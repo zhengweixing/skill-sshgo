@@ -11,15 +11,44 @@ import getpass
 import ipaddress
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import relay_config
 
 # 默认读写 ~/.ssh/config；可用环境变量 SSHGO_CONFIG 指定其他文件
 CONFIG_PATH = os.path.expanduser(os.environ.get("SSHGO_CONFIG") or "~/.ssh/config")
 NAME_INVALID_RE = re.compile(r"[\s*?!,]")
 PASSWORD_RE = re.compile(r"^#\s*sshgo-password:\s?(.*)$")
 ENV_RE = re.compile(r"^#\s*sshgo-env:\s*([A-Za-z_]\w*)=(.*)$")
+
+
+def read_line(sock, timeout=15.0):
+    """Read one newline-terminated line byte-by-byte (never over-reads)."""
+    sock.settimeout(timeout)
+    buf = bytearray()
+    try:
+        while len(buf) < 4096:
+            ch = sock.recv(1)
+            if not ch:
+                return None
+            if ch == b"\n":
+                return bytes(buf).decode("utf-8", "replace")
+            if ch != b"\r":
+                buf += ch
+        return None
+    except (socket.timeout, OSError):
+        return None
+    finally:
+        sock.settimeout(None)
+
+
+def send_line(sock, text):
+    sock.sendall((text + "\n").encode("utf-8", "replace"))
 
 
 def read_config_lines():
@@ -286,6 +315,209 @@ def add_profile():
     print(f"  root@{address}（写入 {CONFIG_PATH}）\n")
 
 
+def write_relay_host(name, client_id, relay, user="root", password=None, token=None):
+    """写入一个走中继的 Host 块（ProxyCommand 拨入中继，按 client_id 找到客户机）"""
+    lines = read_config_lines()
+    if any(b["Name"].lower() == name.lower() for b in parse_config(lines)):
+        return f"已存在名为 '{name}' 的配置，未添加"
+    block = [f"Host {name}"]
+    if password:
+        block.append(f"    # sshgo-password: {password}")
+    if token:
+        # 通过环境变量传给 ProxyCommand，避免出现在命令行/进程列表里
+        block.append(f"    # sshgo-env: SSHGO_RELAY_TOKEN={token}")
+    proxy = f"sshgo proxy {client_id} --relay {relay}"
+    block += [
+        f"    HostName {client_id}",
+        f"    User {user}",
+        f"    ProxyCommand {proxy}",
+        "    StrictHostKeyChecking no",
+        "    UserKnownHostsFile /dev/null",
+    ]
+    if lines and lines[-1].strip():
+        lines.append("")
+    write_config_lines(lines + block + [""])
+    return None
+
+
+def proxy_attach(client_id, relay, token=None):
+    """作为 SSH ProxyCommand 运行：连中继、注册 AGENT、桥接 stdin/stdout 与 socket。"""
+    host, sep, port = relay.rpartition(":")
+    if not sep or not port.isdigit():
+        print("错误: --relay 需为 HOST:PORT，如 1.2.3.4:7000", file=sys.stderr)
+        sys.exit(2)
+    token = token or os.environ.get("SSHGO_RELAY_TOKEN")
+    if not token:
+        print("错误: 缺少 relay token（--token 或 env SSHGO_RELAY_TOKEN）", file=sys.stderr)
+        sys.exit(2)
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=10)
+    except OSError as exc:
+        print(f"错误: 连接中继失败: {exc}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        send_line(sock, f"AGENT {client_id} {token}")
+        reply = read_line(sock)
+        if reply != "OK":
+            print(f"错误: 中继拒绝: {reply}", file=sys.stderr)
+            sys.exit(1)
+    except OSError as exc:
+        print(f"错误: 中继握手失败: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    stop = threading.Event()
+
+    def stdin_to_sock():
+        try:
+            while True:
+                data = os.read(0, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            stop.set()
+
+    def sock_to_stdout():
+        sock.settimeout(1.0)
+        try:
+            while not stop.is_set():
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                try:
+                    os.write(1, data)
+                except OSError:
+                    break
+        finally:
+            stop.set()
+
+    t1 = threading.Thread(target=stdin_to_sock, daemon=True)
+    t2 = threading.Thread(target=sock_to_stdout, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def proxy_cli(argv):
+    """sshgo proxy <client_id> [--relay <host:port>] [--token TOKEN] [--config FILE]"""
+    usage = ("用法: sshgo proxy <client_id> [--relay <host:port>] "
+             "[--token TOKEN] [--config FILE]")
+    if not argv or argv[0].startswith("-"):
+        print(usage, file=sys.stderr)
+        sys.exit(2)
+    client_id = argv[0]
+    relay = token = config_path = None
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--relay", "--token", "--config") and i + 1 < len(argv):
+            if a == "--relay":
+                relay = argv[i + 1]
+            elif a == "--token":
+                token = argv[i + 1]
+            else:
+                config_path = argv[i + 1]
+            i += 2
+        else:
+            print(f"错误: 未知参数 {a}\n{usage}", file=sys.stderr)
+            sys.exit(2)
+    cfg = relay_config.load(config_path)
+    S = "agent"
+    relay = relay_config.pick(relay, os.environ.get("SSHGO_RELAY_ADDR"),
+                              relay_config.get(cfg, S, "relay"), None)
+    token = relay_config.pick(token, os.environ.get("SSHGO_RELAY_TOKEN"),
+                              relay_config.get(cfg, S, "token"), None)
+    client_id = relay_config.pick(client_id, os.environ.get("SSHGO_CLIENT_ID"),
+                                  relay_config.get(cfg, "client", "client_id"), client_id)
+    if not relay:
+        print(f"错误: 缺少 --relay（或 env SSHGO_RELAY_ADDR / [agent] relay）\n{usage}", file=sys.stderr)
+        sys.exit(2)
+    proxy_attach(client_id, relay, token)
+
+
+def add_relay_cli(argv):
+    """sshgo add-relay <名称> --client-id <id> --relay <host:port> [选项]"""
+    usage = ("用法: sshgo add-relay <名称> [--client-id <id>] [--relay <host:port>]\n"
+             "       [--user root] [--password-stdin | --no-password] [--token TOKEN] [--config FILE]")
+    if not argv or argv[0].startswith("-"):
+        print(usage, file=sys.stderr)
+        sys.exit(2)
+    name, rest = argv[0], argv[1:]
+    opts = {"client-id": None, "relay": None, "user": "root", "token": None, "config": None}
+    password_mode = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--client-id", "--relay", "--user", "--token", "--config"):
+            if i + 1 >= len(rest):
+                print(f"错误: {a} 需要一个值\n{usage}", file=sys.stderr)
+                sys.exit(2)
+            opts[a[2:]] = rest[i + 1]
+            i += 2
+        elif a == "--password-stdin":
+            password_mode = "stdin"
+            i += 1
+        elif a == "--no-password":
+            password_mode = "none"
+            i += 1
+        else:
+            print(f"错误: 未知参数 {a}\n{usage}", file=sys.stderr)
+            sys.exit(2)
+
+    cfg = relay_config.load(opts["config"])
+    opts["client-id"] = relay_config.pick(opts["client-id"], os.environ.get("SSHGO_CLIENT_ID"),
+                                          relay_config.get(cfg, "client", "client_id"), None)
+    opts["relay"] = relay_config.pick(opts["relay"], os.environ.get("SSHGO_RELAY_ADDR"),
+                                      relay_config.get(cfg, "agent", "relay"), None)
+    opts["token"] = relay_config.pick(opts["token"], os.environ.get("SSHGO_RELAY_TOKEN"),
+                                      relay_config.get(cfg, "agent", "token"), None)
+
+    relay_host = opts["relay"].split(":")[0] if opts["relay"] else None
+    err = validate_name(name) or (validate_host(relay_host) if relay_host else "缺少 --relay")
+    if not err and not opts["client-id"]:
+        err = "缺少 --client-id"
+    if not err and validate_host(opts["client-id"]):
+        err = "--client-id 格式不正确（用字母数字、点、横线，不要空格）"
+    if not err and ":" not in (opts["relay"] or ""):
+        err = "--relay 需为 HOST:PORT"
+    if err:
+        print(f"错误: {err}\n{usage}", file=sys.stderr)
+        sys.exit(2)
+
+    if password_mode == "stdin":
+        password = sys.stdin.readline().rstrip("\r\n")
+    elif password_mode == "none":
+        password = None
+    elif sys.stdin.isatty():
+        password = getpass.getpass("请输入 sshd_lite 登录密码（回车表示用密钥）: ")
+    else:
+        print("错误: 非交互环境请用 --password-stdin 或 --no-password", file=sys.stderr)
+        sys.exit(2)
+
+    err = write_relay_host(name, opts["client-id"], opts["relay"], opts["user"],
+                           password or None, opts["token"])
+    if err:
+        print(f"错误: {err}", file=sys.stderr)
+        sys.exit(1)
+    print(f"✓ 已添加中继连接: {name} -> {opts['client-id']} via {opts['relay']}")
+
+
 def kiro_session():
     """列出 kiro-cli 的聊天会话"""
     try:
@@ -343,6 +575,11 @@ def show_help():
   sshgo add <名称> --host <地址> [--user U] [--port N]
         [--password-stdin | --no-password] [--identity-file F] [--env K=V]
                                  添加一个主机（非交互）
+  sshgo add-relay <名称> --client-id <id> --relay <host:port>
+        [--user U] [--password-stdin | --no-password] [--token T]
+                                 添加一个走中继的主机（客户机无需端口映射）
+  sshgo proxy <client_id> --relay <host:port> [--token T]
+                                 SSH ProxyCommand 内部使用：拨入中继
   sshgo                          菜单中可添加或删除连接
   sshgo del <名称>               删除一个连接配置
   sshgo kiro-session             列出 kiro-cli 聊天会话
@@ -474,6 +711,12 @@ def main():
         sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] == "kiro-session":
         kiro_session()
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "proxy":
+        proxy_cli(sys.argv[2:])
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "add-relay":
+        add_relay_cli(sys.argv[2:])
         sys.exit(0)
 
     profiles = load_profiles()

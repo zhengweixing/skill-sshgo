@@ -10,7 +10,7 @@ description: 通过 sshgo 按名称登录或操作 ~/.ssh/config 里的远程服
 ## 安装
 
 ```bash
-python3 /Users/kenneth/MyProject/skills/skill-sshgo/sshgo.py install
+python3 /Users/kenneth/.agents/skills/skill-sshgo/sshgo.py install
 ```
 
 会在 `~/.local/bin/sshgo` 生成启动脚本（指向本仓库的 `sshgo.py`）。移动仓库后需重新执行一次。卸载：`sshgo uninstall`。
@@ -116,3 +116,118 @@ sshgo <名称>      # 直接 SSH 登录
 
 - `sshgo kiro-session`：列出 kiro-cli 的聊天会话。
 - `sshgo --help`：完整帮助。
+
+## sshd_lite（配套轻量 SSH 服务端）
+
+`sshd_lite.py` 是一个无需管理员权限的小型 SSH 服务端（基于 paramiko），适合在 Windows 上跑起来后配合 ToDesk/端口映射使用。
+
+能力：
+- 密码登录（环境变量 `SSHD_LITE_PASSWORD`，默认变量名）或公钥登录（`~/.ssh/authorized_keys`）
+- 远程命令执行、交互 shell、SFTP
+- 首次运行自动生成 host key（默认 `~/.ssh/sshd_lite_host_key`）
+
+运行（有 Python 环境时）：
+
+```bash
+# Windows cmd
+set SSHD_LITE_PASSWORD=你的密码
+python sshd_lite.py --bind 127.0.0.1 --port 2222
+
+# macOS/Linux
+SSHD_LITE_PASSWORD=你的密码 python3 sshd_lite.py --bind 127.0.0.1 --port 2222
+```
+
+### 打包成 Windows 独立 exe（目标机不需要 Python）
+
+PyInstaller 必须在 **Windows** 上构建（不能从 macOS 直接产出 Windows exe）。
+
+1. 把 `sshd_lite.py` 和 `build_sshd_lite_windows.cmd` 拷到 Windows 机器同一目录。
+2. 双击运行 `build_sshd_lite_windows.cmd`（会自动安装 paramiko/pyinstaller 并打包）。
+3. 产物在 `dist\sshd_lite.exe`。
+4. 把 `dist\sshd_lite.exe` 和 `start_sshd_lite_windows.cmd` 放到目标目录，按需设置 `SSHD_LITE_PASSWORD` 环境变量，然后双击 `start_sshd_lite_windows.cmd` 启动。
+
+注意：密码优先从环境变量读取，不要把真实密码写进脚本/命令行参数；日志默认写到脚本同目录的 `sshd_lite.log`（如已启用文件日志）。
+
+## sshd_lite --connect（反向连接，客户机无需端口映射）
+
+客户机的远程工具没有端口映射时用这个：客户机**主动拨出**到一台有公网 IP 的中继（`relay.py`），我方再拨入中继，按 client_id 找到客户机。SSH 协议和认证仍是端到端的，中继只转发字节、看不到密码。
+
+### 1. 在公网机器（如 `frp+vpn`）启动中继
+
+```bash
+python3 relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
+```
+
+- `--token` 也可由环境变量 `SSHGO_RELAY_TOKEN` 提供；客户机和中继必须用同一个令牌。
+- 用强随机值，并尽量用防火墙把 7000 端口限制到已知来源 IP。
+- `--agent-wait`（默认 15 秒）：我方拨入时若客户机刚好在重连，会等它重新注册，避免偶发「no client online」。
+- `--ttl`（默认 3600 秒）：清理长时间未配对的连接。
+
+建议用进程守护（systemd/nohup/supervisor）常驻。
+
+### 2. 客户机启动 sshd_lite 反向模式（编译进 exe 的同份代码）
+
+```bash
+# Windows cmd
+set SSHD_LITE_PASSWORD=客户机登录密码
+set SSHGO_RELAY_TOKEN=<强随机令牌>
+python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --user <Windows用户名>
+
+# macOS/Linux
+SSHD_LITE_PASSWORD=密码 SSHGO_RELAY_TOKEN=<令牌> \
+  python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --user <用户名>
+```
+
+- `--client-id` 默认本机 hostname；同一中继上要唯一，我方按它找机器。
+- 断线会自动重连（`--relay-retry` 秒，默认 5）。
+- 认证、shell、SFTP 与监听模式完全一样；只是把「监听端口」换成「拨出注册」。
+
+### 3. 我方添加连接方式（一次性）
+
+```bash
+# 密码登录：把密码从 stdin 传入，不进命令行
+echo '<客户机密码>' | sshgo add-relay <连接名> --client-id <客户机ID> \
+  --relay <中继IP>:7000 --user <用户名> --password-stdin --token '<令牌>'
+
+# 免密/密钥登录
+sshgo add-relay <连接名> --client-id <客户机ID> --relay <中继IP>:7000 \
+  --user <用户名> --no-password --token '<令牌>'
+```
+
+这会写入一个 Host 块，里面用 `ProxyCommand sshgo proxy <客户机ID> --relay ...`。令牌写进 `# sshgo-env: SSHGO_RELAY_TOKEN=`，由 sshgo 注入环境，不出现在命令行。
+
+### 4. 我方使用（和原来完全一样）
+
+```bash
+sshgo <连接名> --cmd 'hostname'          # 执行命令
+sshgo <连接名> --put ./x /path/x          # 上传
+sshgo <连接名> --get /path/y ./y          # 下载
+```
+
+`sshgo proxy <client_id> --relay <host:port> [--token T]` 是给 ssh 内部用的 ProxyCommand，不必手动调用。
+
+### 配置（地址/端口/id/令牌全部可配，无硬编码）
+
+三个脚本都读同一份 INI 配置，优先级 **命令行参数 > 环境变量 > 配置文件 > 内置默认**：
+
+```bash
+# 默认路径 ~/.ssh/sshgo_relay.conf，或用环境变量指定
+export SSHGO_RELAY_CONFIG=/path/to/relay.conf
+```
+
+环境变量（作为各脚本的兜底）：`SSHGO_RELAY_CONFIG`（配置路径）、`SSHGO_RELAY_TOKEN`（令牌）、`SSHGO_RELAY_ADDR`（中继 host:port）、`SSHGO_CLIENT_ID`（客户机 id）。配置文件模板见 `relay.conf.example`，复制后填入实际值：
+
+```ini
+[relay]    bind, port, token, ttl, agent_wait, log_level   # relay.py 用
+[client]   connect, client_id, relay_token, relay_retry    # sshd_lite.py --connect 用
+[agent]    relay, token                                    # sshgo proxy / add-relay 用
+```
+
+于是部署可简化为：中继端 `python3 relay.py --config relay.conf`；客户机 `python3 sshd_lite.py --config relay.conf --user <用户名>`（密码仍走 `SSHD_LITE_PASSWORD` 环境变量）；我方 `sshgo add-relay <名称> --user <用户名> --config relay.conf --password-stdin`。命令行参数仍可单独覆盖任意一项。
+
+### 安全与注意
+
+- 中继的令牌是共享密钥：任何人拿到都能冒充客户机注册或冒充我方连接，务必用强随机值、别外泄。
+- 中继部署在公网，建议限制来源 IP；客户机只**主动拨出**，不需要开放任何入站端口、不需要端口映射。
+- 令牌写在 `~/.ssh/config` 里（权限 600），和客户机登录密码一样，不要提交到仓库。
+- 端到端已验证：注册 → 配对 → SSH 认证 → 执行命令 → 返回输出，以及多轮重连和错误令牌拒绝。

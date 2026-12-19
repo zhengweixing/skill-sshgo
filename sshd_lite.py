@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""sshd_lite.py - a small SSH server you can run without administrator rights.
+
+What you get
+  * public-key and/or password login
+  * remote commands      ssh -p 2222 user@host "dir"
+  * file transfer        sftp -P 2222 user@host
+  * its own host key, generated on first run
+
+Quick start on Windows (no admin rights needed)
+  python3 -m pip install paramiko
+  set SSHD_LITE_PASSWORD=change-me
+  python3 sshd_lite.py --port 2222
+Then forward 127.0.0.1:2222 with ToDesk and from the other side:
+  ssh -p <mapped-port> <windows-user>@<mapped-host>
+
+Quick start on Linux / macOS
+  python3 -m pip install paramiko
+  SSHD_LITE_PASSWORD=change-me python3 sshd_lite.py --port 2222
+
+Key login instead of a password: put your public key into
+~/.ssh/authorized_keys (on Windows %USERPROFILE%\\.ssh\\authorized_keys).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import logging
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import relay_config
+
+try:
+    import paramiko
+except ImportError:  # pragma: no cover
+    sys.exit("paramiko is missing:  python3 -m pip install paramiko")
+
+LOG = logging.getLogger("sshd_lite")
+
+IS_WIN = os.name == "nt"
+NO_WINDOW = 0x08000000 if IS_WIN else 0  # subprocess.CREATE_NO_WINDOW
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+def local_path(path: str) -> str:
+    """Translate an SFTP-style path (POSIX) into a path os can use."""
+    if not IS_WIN:
+        return path
+    path = path.replace("\\", "/")
+    if re.match(r"^/[A-Za-z]:", path):  # /C:/Users/... -> C:/Users/...
+        path = path[1:]
+    return os.path.normpath(path)
+
+
+def read_line(sock: socket.socket, timeout: float = 15.0):
+    """Read one newline-terminated line byte-by-byte (never over-reads)."""
+    sock.settimeout(timeout)
+    buf = bytearray()
+    try:
+        while len(buf) < 4096:
+            ch = sock.recv(1)
+            if not ch:
+                return None
+            if ch == b"\n":
+                return bytes(buf).decode("utf-8", "replace")
+            if ch != b"\r":
+                buf += ch
+        return None
+    except (socket.timeout, OSError):
+        return None
+    finally:
+        sock.settimeout(None)
+
+
+def send_line(sock: socket.socket, text: str) -> None:
+    sock.sendall((text + "\n").encode("utf-8", "replace"))
+
+
+def make_fingerprint(key: paramiko.PKey) -> str:
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def load_or_create_host_key(path: str) -> paramiko.RSAKey:
+    path = os.path.expanduser(path)
+    if os.path.isfile(path):
+        return paramiko.RSAKey(filename=path)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    LOG.info("generating host key %s ...", path)
+    key = paramiko.RSAKey.generate(3072)
+    key.write_private_key_file(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return key
+
+
+def safe_send(channel: paramiko.Channel, data: bytes) -> bool:
+    try:
+        channel.sendall(data)
+        return True
+    except (OSError, EOFError):
+        return False
+
+
+def finish(channel: paramiko.Channel, status: int) -> None:
+    try:
+        channel.send_exit_status(status)
+    except Exception:  # noqa: BLE001 - channel may already be gone
+        pass
+    try:
+        channel.shutdown_write()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        channel.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------
+# authentication
+# --------------------------------------------------------------------------
+class Authenticator:
+    def __init__(self, user: str, password: str | None, key_file: str | None):
+        self.user = user
+        self.password = password
+        self.key_file = key_file
+
+    def check_password(self, username: str, password: str) -> bool:
+        if username != self.user or not self.password:
+            return False
+        return hmac.compare_digest(password.encode(), self.password.encode())
+
+    def check_key(self, username: str, key: paramiko.PKey) -> bool:
+        if username != self.user or not self.key_file:
+            return False
+        try:
+            with open(self.key_file, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            return False
+        blob = key.get_base64()
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if blob and blob in line:
+                return True
+        return False
+
+
+# --------------------------------------------------------------------------
+# command execution
+# --------------------------------------------------------------------------
+def build_argv(command: str, shell: str) -> list[str]:
+    if shell == "powershell":
+        prefix = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }; "
+        return [
+            "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-Command", prefix + command,
+        ]
+    if shell == "cmd":
+        return ["cmd.exe", "/d", "/s", "/c", "chcp 65001 >nul & " + command]
+    return [shell, "-c", command]
+
+
+def interactive_argv(shell: str) -> list[str]:
+    if shell == "powershell":
+        return ["powershell.exe", "-NoLogo", "-NoProfile"]
+    if shell == "cmd":
+        return ["cmd.exe"]
+    return [shell, "-i"]
+
+
+def run_command(channel: paramiko.Channel, command: str, shell: str) -> None:
+    LOG.info("exec: %s", command)
+    try:
+        proc = subprocess.Popen(
+            build_argv(command, shell),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001
+        safe_send(channel, f"sshd_lite: cannot start command: {exc}\n".encode())
+        finish(channel, 127)
+        return
+
+    def pump_stdin() -> None:
+        try:
+            while True:
+                data = channel.recv(4096)
+                if not data:
+                    break
+                proc.stdin.write(data)  # type: ignore[union-attr]
+                proc.stdin.flush()  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                proc.stdin.close()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=pump_stdin, daemon=True).start()
+    try:
+        while True:
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            if not safe_send(channel, chunk):
+                proc.kill()
+                break
+    finally:
+        status = proc.wait()
+        LOG.info("exit %s: %s", status, command)
+        finish(channel, status)
+
+
+def run_shell(channel: paramiko.Channel, shell: str) -> None:
+    try:
+        proc = subprocess.Popen(
+            interactive_argv(shell),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001
+        safe_send(channel, f"sshd_lite: cannot start shell: {exc}\n".encode())
+        finish(channel, 127)
+        return
+
+    def pump_out() -> None:
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            if not safe_send(channel, chunk):
+                break
+
+    threading.Thread(target=pump_out, daemon=True).start()
+    try:
+        while True:
+            data = channel.recv(4096)
+            if not data:
+                break
+            proc.stdin.write(data)  # type: ignore[union-attr]
+            proc.stdin.flush()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        finish(channel, 0)
+
+
+# --------------------------------------------------------------------------
+# SFTP
+# --------------------------------------------------------------------------
+class SftpHandle(paramiko.SFTPHandle):
+    def stat(self):
+        try:
+            f = self.readfile or self.writefile
+            return paramiko.SFTPAttributes.from_stat(os.fstat(f.fileno()))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+
+class SftpServer(paramiko.SFTPServerInterface):
+    def _local(self, path: str) -> str:
+        return local_path(path)
+
+    def list_folder(self, path):
+        path = self._local(path)
+        try:
+            out = []
+            for name in os.listdir(path):
+                attr = paramiko.SFTPAttributes.from_stat(
+                    os.stat(os.path.join(path, name))
+                )
+                attr.filename = name
+                out.append(attr)
+            return out
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def stat(self, path):
+        try:
+            return paramiko.SFTPAttributes.from_stat(os.stat(self._local(path)))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def lstat(self, path):
+        try:
+            return paramiko.SFTPAttributes.from_stat(os.lstat(self._local(path)))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def open(self, path, flags, attr):
+        path = self._local(path)
+        try:
+            flags |= getattr(os, "O_BINARY", 0)
+            mode = getattr(attr, "st_mode", None) or 0o666
+            fd = os.open(path, flags, mode)
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        if flags & os.O_WRONLY:
+            fstr = "wb"
+        elif flags & os.O_RDWR:
+            fstr = "r+b"
+        else:
+            fstr = "rb"
+        try:
+            fobj = os.fdopen(fd, fstr)
+        except OSError as exc:
+            os.close(fd)
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        handle = SftpHandle(flags)
+        handle.filename = path
+        if "r" in fstr:
+            handle.readfile = fobj
+        if fstr in ("wb", "r+b"):
+            handle.writefile = fobj
+        return handle
+
+    def remove(self, path):
+        try:
+            os.remove(self._local(path))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def rename(self, oldpath, newpath):
+        try:
+            os.replace(self._local(oldpath), self._local(newpath))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def mkdir(self, path, attr):
+        try:
+            os.mkdir(self._local(path), getattr(attr, "st_mode", None) or 0o777)
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def rmdir(self, path):
+        try:
+            os.rmdir(self._local(path))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def chattr(self, path, attr):
+        path = self._local(path)
+        try:
+            if attr.st_mode is not None:
+                os.chmod(path, attr.st_mode)
+            if attr.st_atime is not None or attr.st_mtime is not None:
+                st = os.stat(path)
+                os.utime(
+                    path,
+                    (
+                        attr.st_atime if attr.st_atime is not None else st.st_atime,
+                        attr.st_mtime if attr.st_mtime is not None else st.st_mtime,
+                    ),
+                )
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def readlink(self, path):
+        try:
+            return os.readlink(self._local(path))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def symlink(self, target_path, path):
+        try:
+            os.symlink(self._local(target_path), self._local(path))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def canonicalize(self, path):
+        if not path or path == ".":
+            return os.getcwd().replace("\\", "/")
+        return os.path.abspath(self._local(path)).replace("\\", "/")
+
+
+# --------------------------------------------------------------------------
+# SSH server
+# --------------------------------------------------------------------------
+class SshLiteServer(paramiko.ServerInterface):
+    def __init__(self, auth: Authenticator, shell: str):
+        self.auth = auth
+        self.shell = shell
+
+    def check_channel_request(self, kind, chanid):
+        if kind == "session":
+            return paramiko.OPEN_SUCCEEDED
+        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def check_auth_password(self, username, password):
+        ok = self.auth.check_password(username, password)
+        LOG.info("password auth for %r: %s", username, "ok" if ok else "failed")
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+
+    def check_auth_publickey(self, username, key):
+        ok = self.auth.check_key(username, key)
+        LOG.info("publickey auth for %r: %s", username, "ok" if ok else "failed")
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, username):
+        methods = []
+        if self.auth.key_file:
+            methods.append("publickey")
+        if self.auth.password:
+            methods.append("password")
+        return ",".join(methods) or "none"
+
+    def check_channel_exec_request(self, channel, command):
+        text = command.decode("utf-8", "replace") if isinstance(command, bytes) else command
+        threading.Thread(
+            target=run_command, args=(channel, text, self.shell), daemon=True
+        ).start()
+        return True
+
+    def check_channel_shell_request(self, channel):
+        threading.Thread(
+            target=run_shell, args=(channel, self.shell), daemon=True
+        ).start()
+        return True
+
+    def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
+        return True
+
+
+def serve_client(client: socket.socket, addr, host_key, auth, shell) -> None:
+    peer = f"{addr[0]}:{addr[1]}"
+    LOG.info("%s connected", peer)
+    transport = paramiko.Transport(client)
+    transport.add_server_key(host_key)
+    transport.set_subsystem_handler("sftp", paramiko.SFTPServer, SftpServer)
+    try:
+        transport.start_server(server=SshLiteServer(auth, shell))
+    except (paramiko.SSHException, EOFError, OSError) as exc:
+        LOG.warning("%s: handshake failed: %s", peer, exc)
+        transport.close()
+        return
+    while transport.is_active():
+        time.sleep(1)
+    transport.close()
+    LOG.info("%s disconnected", peer)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Tiny SSH server that runs without administrator rights."
+    )
+    parser.add_argument("--bind", default="127.0.0.1",
+                        help="address to listen on (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=2222,
+                        help="port to listen on (default: 2222)")
+    parser.add_argument("--user",
+                        help="the only user name allowed to log in (default: current user)")
+    parser.add_argument("--password-env", default="SSHD_LITE_PASSWORD",
+                        help="environment variable holding the password "
+                             "(default: SSHD_LITE_PASSWORD; pass '' to disable password login)")
+    parser.add_argument("--authorized-keys", default="~/.ssh/authorized_keys",
+                        help="public keys file (default: ~/.ssh/authorized_keys)")
+    parser.add_argument("--host-key", default="~/.ssh/sshd_lite_host_key",
+                        help="host key file, created on first run")
+    parser.add_argument("--shell", choices=["auto", "powershell", "cmd", "bash", "sh"],
+                        default="auto",
+                        help="shell for commands (default: auto = powershell on Windows, bash elsewhere)")
+    parser.add_argument("--log-level", default="INFO",
+                        choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    parser.add_argument("--config",
+                        help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
+    parser.add_argument("--connect", metavar="HOST:PORT",
+                        help="reverse mode: dial out to the relay instead of listening "
+                             "(no port mapping needed on this machine)")
+    parser.add_argument("--client-id",
+                        help="id to register with the relay (default: this hostname)")
+    parser.add_argument("--relay-token",
+                        help="shared relay token (default: env SSHGO_RELAY_TOKEN)")
+    parser.add_argument("--relay-retry", type=int,
+                        help="seconds before reconnecting to the relay (default: 5)")
+    return parser
+
+
+def serve_reverse(relay_host: str, relay_port: int, client_id: str, token: str,
+                  retry: int, host_key, auth, shell: str) -> None:
+    """Dial out to the relay, register, and serve SSH over the paired socket."""
+    while True:
+        sock = None
+        try:
+            sock = socket.create_connection((relay_host, relay_port), timeout=10)
+            send_line(sock, f"CLIENT {client_id} {token}")
+            reply = read_line(sock)
+            if reply != "OK":
+                LOG.warning("relay refused registration: %r", reply)
+                sock.close()
+                sock = None
+                time.sleep(retry)
+                continue
+            LOG.info("registered as %s, waiting for an agent ...", client_id)
+            # Reuse the exact same SSH server logic over the paired socket.
+            serve_client(sock, (relay_host, relay_port), host_key, auth, shell)
+            LOG.info("session ended, re-registering")
+        except (OSError, EOFError) as exc:
+            LOG.warning("relay connection error: %s", exc)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        time.sleep(retry)
+
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    shell = args.shell
+    if shell == "auto":
+        shell = "powershell" if IS_WIN else "bash"
+
+    user = args.user or getpass.getuser()
+
+    password = None
+    if args.password_env:
+        password = os.environ.get(args.password_env)
+
+    key_file = os.path.expanduser(args.authorized_keys)
+    if not os.path.isfile(key_file):
+        key_file = None
+
+    if not password and not key_file:
+        sys.exit(
+            "no login configured: set the environment variable "
+            f"{args.password_env or 'SSHD_LITE_PASSWORD'} or put a public key in "
+            f"{args.authorized_keys}"
+        )
+
+    host_key = load_or_create_host_key(args.host_key)
+    auth = Authenticator(user, password, key_file)
+
+    cfg = relay_config.load(args.config)
+    S = "client"
+    connect = relay_config.pick(args.connect, os.environ.get("SSHGO_RELAY_ADDR"),
+                                relay_config.get(cfg, S, "connect"), None)
+    if connect:
+        host, sep, port_text = connect.rpartition(":")
+        if not sep or not port_text.isdigit():
+            sys.exit("--connect must be HOST:PORT, e.g. 1.2.3.4:7000")
+        client_id = relay_config.pick(args.client_id, os.environ.get("SSHGO_CLIENT_ID"),
+                                      relay_config.get(cfg, S, "client_id"), socket.gethostname())
+        relay_token = relay_config.pick(args.relay_token, os.environ.get("SSHGO_RELAY_TOKEN"),
+                                        relay_config.get(cfg, S, "relay_token"), None)
+        retry = relay_config.pick(args.relay_retry, None,
+                                  relay_config.get(cfg, S, "relay_retry"), 5)
+        if not relay_token:
+            sys.exit("relay token required: --relay-token, env SSHGO_RELAY_TOKEN, or [client] relay_token")
+        LOG.info("reverse mode: relay %s:%s  id: %s", host, port_text, client_id)
+        try:
+            serve_reverse(host, int(port_text), client_id, relay_token,
+                          int(retry), host_key, auth, shell)
+        except KeyboardInterrupt:
+            LOG.info("stopping")
+        return
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((args.bind, args.port))
+    except OSError as exc:
+        sys.exit(f"cannot listen on {args.bind}:{args.port}: {exc}")
+    sock.listen(16)
+
+    LOG.info("sshd_lite listening on %s:%d", args.bind, args.port)
+    LOG.info("user: %s   shell: %s", user, shell)
+    LOG.info("password login: %s", "yes" if password else "no")
+    LOG.info("key login: %s", key_file or "no")
+    LOG.info("host key fingerprint: %s", make_fingerprint(host_key))
+
+    try:
+        while True:
+            client, addr = sock.accept()
+            threading.Thread(
+                target=serve_client,
+                args=(client, addr, host_key, auth, shell),
+                daemon=True,
+            ).start()
+    except KeyboardInterrupt:
+        LOG.info("stopping")
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
