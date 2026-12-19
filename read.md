@@ -100,7 +100,9 @@ SSHD_LITE_PASSWORD=密码 python3 sshd_lite.py --port 2222
 
 ## 5. sshd_lite --connect：反向连接（客户机无端口映射时）
 
-客户机远程工具没有端口映射、也不愿装 frpc 时用这个：客户机**主动拨出**到公网中继 `relay.py`，我方再拨入中继，按 client_id 找到客户机。SSH 协议和认证端到端，中继只转发字节、看不到密码。
+客户机远程工具没有端口映射、也不愿装 frpc 时用这个：客户机**主动拨出**到公网中继 `relay.py`，我方再拨入中继，按 client_id 找到客户机。SSH 协议端到端，中继只转发字节。
+
+**认证只靠 clientid + token**：中继层已用 `client_id` + `token` 完成认证，反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证），不再需要 `SSHD_LITE_PASSWORD`。用户名随意填，不要求是真实系统账号。
 
 ### 5.1 公网机器启动中继
 
@@ -116,30 +118,26 @@ python3 relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
 
 ```bash
 # Windows cmd
-set SSHD_LITE_PASSWORD=客户机登录密码
 set SSHGO_RELAY_TOKEN=<令牌>
-python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --user <Windows用户名>
+python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 
 # macOS/Linux
-SSHD_LITE_PASSWORD=密码 SSHGO_RELAY_TOKEN=<令牌> \
-  python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
+SSHGO_RELAY_TOKEN=<令牌> python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 ```
 
+- 不需要 `SSHD_LITE_PASSWORD`、不需要 `--user`（用户名随意，认证只靠 clientid + token）。
 - `--client-id` 默认本机 hostname，同一中继上要唯一；断线自动重连（`--relay-retry` 秒，默认 5）。
-- 认证、shell、SFTP 与监听模式一致。
+- shell、SFTP 与监听模式一致。
 
 ### 5.3 我方添加连接方式（一次性）
 
 ```bash
-echo '<客户机密码>' | sshgo add-relay <连接名> --client-id <客户机ID> \
-  --relay <中继IP>:7000 --user <用户名> --password-stdin --token '<令牌>'
-
-# 免密/密钥
-sshgo add-relay <连接名> --client-id <客户机ID> --relay <中继IP>:7000 \
-  --user <用户名> --no-password --token '<令牌>'
+sshgo add-relay <连接名> --client-id <客户机ID> \
+  --relay <中继IP>:7000 --user <任意用户名> --no-password --token '<令牌>'
 ```
 
-写入一个 Host 块，内部用 `ProxyCommand sshgo proxy <客户机ID> --relay ...`，令牌写在 `# sshgo-env: SSHGO_RELAY_TOKEN=`，由 sshgo 注入环境、不进命令行。
+- 反向模式无需密码，用 `--no-password`；`--user` 随便填（`none` 认证不校验用户名）。
+- 写入一个 Host 块，内部用 `ProxyCommand sshgo proxy <客户机ID> --relay ...`，令牌写在 `# sshgo-env: SSHGO_RELAY_TOKEN=`，由 sshgo 注入环境、不进命令行。
 
 ### 5.4 我方使用（和原来一样）
 
@@ -176,10 +174,10 @@ export SSHGO_RELAY_CONFIG=/path/to/relay.conf   # 默认 ~/.ssh/sshgo_relay.conf
 ```bash
 # 中继端
 python3 relay.py --config relay.conf
-# 客户机（密码仍走 SSHD_LITE_PASSWORD 环境变量）
-python3 sshd_lite.py --config relay.conf --user <用户名>
-# 我方
-echo '<密码>' | sshgo add-relay <名称> --user <用户名> --config relay.conf --password-stdin
+# 客户机（只靠 clientid + token，无需密码）
+python3 sshd_lite.py --config relay.conf
+# 我方（无需密码）
+sshgo add-relay <名称> --user any --no-password --config relay.conf
 ```
 
 命令行参数仍可单独覆盖任意一项。

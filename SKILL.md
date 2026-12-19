@@ -150,7 +150,9 @@ PyInstaller 必须在 **Windows** 上构建（不能从 macOS 直接产出 Windo
 
 ## sshd_lite --connect（反向连接，客户机无需端口映射）
 
-客户机的远程工具没有端口映射时用这个：客户机**主动拨出**到一台有公网 IP 的中继（`relay.py`），我方再拨入中继，按 client_id 找到客户机。SSH 协议和认证仍是端到端的，中继只转发字节、看不到密码。
+客户机的远程工具没有端口映射时用这个：客户机**主动拨出**到一台有公网 IP 的中继（`relay.py`），我方再拨入中继，按 client_id 找到客户机。SSH 协议端到端，中继只转发字节。
+
+**认证只靠 clientid + token**：中继层已用 `client_id` + `token` 完成认证，反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证），不再需要 `SSHD_LITE_PASSWORD`。用户名随意填，不要求是真实系统账号。
 
 ### 1. 在公网机器（如 `frp+vpn`）启动中继
 
@@ -169,30 +171,26 @@ python3 relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
 
 ```bash
 # Windows cmd
-set SSHD_LITE_PASSWORD=客户机登录密码
 set SSHGO_RELAY_TOKEN=<强随机令牌>
-python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --user <Windows用户名>
+python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 
 # macOS/Linux
-SSHD_LITE_PASSWORD=密码 SSHGO_RELAY_TOKEN=<令牌> \
-  python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --user <用户名>
+SSHGO_RELAY_TOKEN=<令牌> python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 ```
 
+- 不需要 `SSHD_LITE_PASSWORD`、不需要 `--user`（用户名随意，认证只靠 clientid + token）。
 - `--client-id` 默认本机 hostname；同一中继上要唯一，我方按它找机器。
 - 断线会自动重连（`--relay-retry` 秒，默认 5）。
-- 认证、shell、SFTP 与监听模式完全一样；只是把「监听端口」换成「拨出注册」。
+- shell、SFTP 与监听模式一样；只是把「监听端口」换成「拨出注册」。
 
 ### 3. 我方添加连接方式（一次性）
 
 ```bash
-# 密码登录：把密码从 stdin 传入，不进命令行
-echo '<客户机密码>' | sshgo add-relay <连接名> --client-id <客户机ID> \
-  --relay <中继IP>:7000 --user <用户名> --password-stdin --token '<令牌>'
-
-# 免密/密钥登录
-sshgo add-relay <连接名> --client-id <客户机ID> --relay <中继IP>:7000 \
-  --user <用户名> --no-password --token '<令牌>'
+sshgo add-relay <连接名> --client-id <客户机ID> \
+  --relay <中继IP>:7000 --user <任意用户名> --no-password --token '<令牌>'
 ```
+
+反向模式无需密码，用 `--no-password`；`--user` 随便填（`none` 认证不校验用户名）。
 
 这会写入一个 Host 块，里面用 `ProxyCommand sshgo proxy <客户机ID> --relay ...`。令牌写进 `# sshgo-env: SSHGO_RELAY_TOKEN=`，由 sshgo 注入环境，不出现在命令行。
 
@@ -223,11 +221,12 @@ export SSHGO_RELAY_CONFIG=/path/to/relay.conf
 [agent]    relay, token                                    # sshgo proxy / add-relay 用
 ```
 
-于是部署可简化为：中继端 `python3 relay.py --config relay.conf`；客户机 `python3 sshd_lite.py --config relay.conf --user <用户名>`（密码仍走 `SSHD_LITE_PASSWORD` 环境变量）；我方 `sshgo add-relay <名称> --user <用户名> --config relay.conf --password-stdin`。命令行参数仍可单独覆盖任意一项。
+于是部署可简化为：中继端 `python3 relay.py --config relay.conf`；客户机 `python3 sshd_lite.py --config relay.conf`（只靠 clientid + token，无需密码）；我方 `sshgo add-relay <名称> --user any --no-password --config relay.conf`。命令行参数仍可单独覆盖任意一项。
 
 ### 安全与注意
 
 - 中继的令牌是共享密钥：任何人拿到都能冒充客户机注册或冒充我方连接，务必用强随机值、别外泄。
 - 中继部署在公网，建议限制来源 IP；客户机只**主动拨出**，不需要开放任何入站端口、不需要端口映射。
 - 令牌写在 `~/.ssh/config` 里（权限 600），和客户机登录密码一样，不要提交到仓库。
+- 反向模式信任中继（SSH `none` 认证），安全性完全依赖中继 token：token 泄露等于客户机被接管，务必保管好。监听模式仍有密码/公钥认证。
 - 端到端已验证：注册 → 配对 → SSH 认证 → 执行命令 → 返回输出，以及多轮重连和错误令牌拒绝。

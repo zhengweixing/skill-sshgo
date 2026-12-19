@@ -139,17 +139,24 @@ def finish(channel: paramiko.Channel, status: int) -> None:
 # authentication
 # --------------------------------------------------------------------------
 class Authenticator:
-    def __init__(self, user: str, password: str | None, key_file: str | None):
+    def __init__(self, user: str, password: str | None, key_file: str | None,
+                 trust: bool = False):
         self.user = user
         self.password = password
         self.key_file = key_file
+        # trust=True: 信任中继层的 token 认证，SSH 层接受任意用户名、无需密码
+        self.trust = trust
 
     def check_password(self, username: str, password: str) -> bool:
+        if self.trust:
+            return True
         if username != self.user or not self.password:
             return False
         return hmac.compare_digest(password.encode(), self.password.encode())
 
     def check_key(self, username: str, key: paramiko.PKey) -> bool:
+        if self.trust:
+            return True
         if username != self.user or not self.key_file:
             return False
         try:
@@ -423,6 +430,13 @@ class SshLiteServer(paramiko.ServerInterface):
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
+    def check_auth_none(self, username):
+        # 反向模式信任中继：接受任意用户名的 "none" 认证
+        if self.auth.trust:
+            LOG.info("none auth for %r: ok (relay-trusted)", username)
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
     def check_auth_password(self, username, password):
         ok = self.auth.check_password(username, password)
         LOG.info("password auth for %r: %s", username, "ok" if ok else "failed")
@@ -434,6 +448,8 @@ class SshLiteServer(paramiko.ServerInterface):
         return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
+        if self.auth.trust:
+            return "none"
         methods = []
         if self.auth.key_file:
             methods.append("publickey")
@@ -553,8 +569,38 @@ def main(argv=None) -> None:
     if shell == "auto":
         shell = "powershell" if IS_WIN else "bash"
 
-    user = args.user or getpass.getuser()
+    cfg = relay_config.load(args.config)
+    S = "client"
+    connect = relay_config.pick(args.connect, os.environ.get("SSHGO_RELAY_ADDR"),
+                                relay_config.get(cfg, S, "connect"), None)
 
+    user = args.user or getpass.getuser()
+    host_key = load_or_create_host_key(args.host_key)
+
+    if connect:
+        # 反向模式：中继层已用 client_id + token 认证，SSH 层信任即可，不再要用户名/密码
+        host, sep, port_text = connect.rpartition(":")
+        if not sep or not port_text.isdigit():
+            sys.exit("--connect must be HOST:PORT, e.g. 1.2.3.4:7000")
+        client_id = relay_config.pick(args.client_id, os.environ.get("SSHGO_CLIENT_ID"),
+                                      relay_config.get(cfg, S, "client_id"), socket.gethostname())
+        relay_token = relay_config.pick(args.relay_token, os.environ.get("SSHGO_RELAY_TOKEN"),
+                                        relay_config.get(cfg, S, "relay_token"), None)
+        retry = relay_config.pick(args.relay_retry, None,
+                                  relay_config.get(cfg, S, "relay_retry"), 5)
+        if not relay_token:
+            sys.exit("relay token required: --relay-token, env SSHGO_RELAY_TOKEN, or [client] relay_token")
+        auth = Authenticator(user, None, None, trust=True)
+        LOG.info("reverse mode: relay %s:%s  id: %s  (auth: relay-trusted, no SSH password)",
+                 host, port_text, client_id)
+        try:
+            serve_reverse(host, int(port_text), client_id, relay_token,
+                          int(retry), host_key, auth, shell)
+        except KeyboardInterrupt:
+            LOG.info("stopping")
+        return
+
+    # 监听模式：保持原样，仍需密码或公钥
     password = None
     if args.password_env:
         password = os.environ.get(args.password_env)
@@ -570,32 +616,7 @@ def main(argv=None) -> None:
             f"{args.authorized_keys}"
         )
 
-    host_key = load_or_create_host_key(args.host_key)
     auth = Authenticator(user, password, key_file)
-
-    cfg = relay_config.load(args.config)
-    S = "client"
-    connect = relay_config.pick(args.connect, os.environ.get("SSHGO_RELAY_ADDR"),
-                                relay_config.get(cfg, S, "connect"), None)
-    if connect:
-        host, sep, port_text = connect.rpartition(":")
-        if not sep or not port_text.isdigit():
-            sys.exit("--connect must be HOST:PORT, e.g. 1.2.3.4:7000")
-        client_id = relay_config.pick(args.client_id, os.environ.get("SSHGO_CLIENT_ID"),
-                                      relay_config.get(cfg, S, "client_id"), socket.gethostname())
-        relay_token = relay_config.pick(args.relay_token, os.environ.get("SSHGO_RELAY_TOKEN"),
-                                        relay_config.get(cfg, S, "relay_token"), None)
-        retry = relay_config.pick(args.relay_retry, None,
-                                  relay_config.get(cfg, S, "relay_retry"), 5)
-        if not relay_token:
-            sys.exit("relay token required: --relay-token, env SSHGO_RELAY_TOKEN, or [client] relay_token")
-        LOG.info("reverse mode: relay %s:%s  id: %s", host, port_text, client_id)
-        try:
-            serve_reverse(host, int(port_text), client_id, relay_token,
-                          int(retry), host_key, auth, shell)
-        except KeyboardInterrupt:
-            LOG.info("stopping")
-        return
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
