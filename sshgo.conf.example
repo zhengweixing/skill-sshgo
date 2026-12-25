@@ -1,31 +1,72 @@
-# sshgo 反向连接配置示例
-# 复制为 ~/.ssh/sshgo_relay.conf，或用环境变量 SSHGO_RELAY_CONFIG 指定路径。
-# 每个值都可由命令行参数覆盖；优先级：命令行 > 环境变量 > 本文件 > 内置默认值。
+# sshgo 配置文件模板：复制为 sshgo.conf 后填写（sshgo.conf 已被 .gitignore 忽略，不会提交）
 #
-# 环境变量：
-#   SSHGO_RELAY_CONFIG  配置文件路径
-#   SSHGO_RELAY_TOKEN   共享令牌（下面 token / relay_token 都用它作兜底）
-#   SSHGO_RELAY_ADDR    中继地址 host:port（下面 connect / relay 都用它作兜底）
-#   SSHGO_CLIENT_ID     客户机 id
+# 整体结构：三个角色，共用同一个 token（相当于暗号）
+#
+#   客户机 (sshd_lite) ──主动连出──▶ 中继 (relay，有公网 IP) ◀──连入── 我方 (sshgo)
+#
+# 只填你这台机器扮演的角色那一段即可：
+#   [server] 直连模式的 SSH 服务端（sshgo_server 读这段，不经过中继）
+#   [relay]  这台机器跑中继服务
+#   [client] 这台机器是客户机（被远程控制的一方）
+#   [agent]  这台机器是我方（用 sshgo 去连客户机）
+#
+# 下面 relay / client / agent 三段里的 token 必须是同一个值。
+# 生成随机 token： python3 -c "import secrets;print(secrets.token_urlsafe(32))"
+# 中继的 token 保持 CHANGE_ME 开头的占位值时，中继启动会自动生成一个临时 token 并打印出来。
+#
+# 取值优先级：命令行参数 > 环境变量 > 本文件 > 内置默认值
 
-# 中继服务端（relay.py 读取）
-[relay]
-bind = 0.0.0.0
-port = 7000
-# 用一个强随机值，例如：python3 -c "import secrets;print(secrets.token_urlsafe(32))"
-token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
-ttl = 3600
-agent_wait = 15
+
+# ---------- 直连模式服务端（sshgo_server.cmd / sshgo_server.sh 使用）----------
+# 客户机自己监听端口，配合 ToDesk / 端口映射使用，不经过中继。
+[server]
+# 监听地址：127.0.0.1 只允许本机访问；要让外部直接访问改成 0.0.0.0
+bind = 127.0.0.1
+# 监听端口
+port = 2222
+# 允许登录的唯一用户名，留空则用当前系统用户名
+user = sshgo_root
+# 登录密码。留空则只能用公钥登录（authorized_keys）。
+# 直连模式不读环境变量，密码只从这里取。明文存放，注意控制文件权限、不要提交。
+password = CHANGE_ME_USE_A_LONG_RANDOM_STRING
+# 公钥文件，留空用 ~/.ssh/authorized_keys
+authorized_keys =
+# 命令使用的 shell：auto / powershell / cmd / bash / sh，auto 表示 Windows 用 powershell，其他用 bash
+shell = auto
 log_level = INFO
 
-# 客户机（sshd_lite.py --connect 读取）
+
+# ---------- 中继服务（在有公网 IP 的服务器上用）----------
+[relay]
+# 监听地址，0.0.0.0 表示接受所有来源
+bind = 0.0.0.0
+# 监听端口，需要在防火墙放行
+port = 7000
+# 暗号，客户机和我方都要带上它才能接入
+token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
+# 客户机连上来后，若 N 秒内没人来取就丢弃（秒）
+ttl = 3600
+# 我方连入时，客户机还没到，最多等多少秒
+agent_wait = 15
+# 日志级别：DEBUG / INFO / WARNING / ERROR
+log_level = INFO
+
+
+# ---------- 客户机（被远程控制的机器上用）----------
 [client]
+# 中继的 地址:端口（改成你中继的公网 IP）
 connect = 1.2.3.4:7000
+# 给这台客户机起个唯一名字，我方靠它找到这台机器
 client_id = customer-win-01
+# 暗号，要和 [relay] 的 token 一致
 relay_token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
+# 断线后每隔多少秒重连一次
 relay_retry = 5
 
-# 我方（sshgo proxy / add-relay 读取）
+
+# ---------- 我方（运行 sshgo 的机器上用）----------
 [agent]
+# 中继的 地址:端口（和上面 connect 相同）
 relay = 1.2.3.4:7000
+# 暗号，要和 [relay] 的 token 一致
 token = CHANGE_ME_USE_A_LONG_RANDOM_STRING

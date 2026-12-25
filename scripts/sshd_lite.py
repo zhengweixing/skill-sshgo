@@ -10,14 +10,14 @@ What you get
 
 Quick start on Windows (no admin rights needed)
   python3 -m pip install paramiko
-  set SSHD_LITE_PASSWORD=change-me
-  python3 sshd_lite.py --port 2222
+  (set [server] user / password in sshgo.conf)
+  python3 sshd_lite.py --config sshgo.conf
 Then forward 127.0.0.1:2222 with ToDesk and from the other side:
   ssh -p <mapped-port> <windows-user>@<mapped-host>
 
 Quick start on Linux / macOS
   python3 -m pip install paramiko
-  SSHD_LITE_PASSWORD=change-me python3 sshd_lite.py --port 2222
+  python3 sshd_lite.py --config sshgo.conf
 
 Key login instead of a password: put your public key into
 ~/.ssh/authorized_keys (on Windows %USERPROFILE%\\.ssh\\authorized_keys).
@@ -33,6 +33,7 @@ import hmac
 import logging
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -47,6 +48,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("paramiko is missing:  python3 -m pip install paramiko")
 
+PLACEHOLDER_PASSWORD = "CHANGE_ME_USE_A_LONG_RANDOM_STRING"
 LOG = logging.getLogger("sshd_lite")
 
 IS_WIN = os.name == "nt"
@@ -496,26 +498,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Tiny SSH server that runs without administrator rights."
     )
-    parser.add_argument("--bind", default="127.0.0.1",
-                        help="address to listen on (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=2222,
-                        help="port to listen on (default: 2222)")
+    parser.add_argument("--bind",
+                        help="address to listen on (default: [server] bind or 127.0.0.1)")
+    parser.add_argument("--port", type=int,
+                        help="port to listen on (default: [server] port or 2222)")
     parser.add_argument("--user",
                         help="the only user name allowed to log in (default: current user)")
-    parser.add_argument("--password-env", default="SSHD_LITE_PASSWORD",
-                        help="environment variable holding the password "
-                             "(default: SSHD_LITE_PASSWORD; pass '' to disable password login)")
-    parser.add_argument("--authorized-keys", default="~/.ssh/authorized_keys",
-                        help="public keys file (default: ~/.ssh/authorized_keys)")
-    parser.add_argument("--host-key", default="~/.ssh/sshd_lite_host_key",
-                        help="host key file, created on first run")
+    parser.add_argument("--authorized-keys",
+                        help="public keys file (default: [server] authorized_keys or ~/.ssh/authorized_keys)")
+    parser.add_argument("--host-key",
+                        help="host key file, created on first run (default: ~/.ssh/sshd_lite_host_key)")
     parser.add_argument("--shell", choices=["auto", "powershell", "cmd", "bash", "sh"],
-                        default="auto",
                         help="shell for commands (default: auto = powershell on Windows, bash elsewhere)")
-    parser.add_argument("--log-level", default="INFO",
+    parser.add_argument("--log-level",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--config",
                         help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
+    parser.add_argument("--direct", action="store_true",
+                        help="force direct (listening) mode; ignore [client] connect in the config")
     parser.add_argument("--connect", metavar="HOST:PORT",
                         help="reverse mode: dial out to the relay instead of listening "
                              "(no port mapping needed on this machine)")
@@ -560,22 +560,35 @@ def serve_reverse(relay_host: str, relay_port: int, client_id: str, token: str,
 
 def main(argv=None) -> None:
     args = build_parser().parse_args(argv)
+    cfg = relay_config.load(args.config)
+    SV = "server"
+    log_level = relay_config.pick(args.log_level, None,
+                                  relay_config.get(cfg, SV, "log_level"), "INFO")
     logging.basicConfig(
-        level=getattr(logging, args.log_level),
+        level=getattr(logging, log_level),
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    shell = args.shell
+    shell = relay_config.pick(args.shell, None, relay_config.get(cfg, SV, "shell"), "auto")
     if shell == "auto":
         shell = "powershell" if IS_WIN else "bash"
-
-    cfg = relay_config.load(args.config)
+    bind = relay_config.pick(args.bind, None, relay_config.get(cfg, SV, "bind"), "127.0.0.1")
+    port = int(relay_config.pick(args.port, None, relay_config.get(cfg, SV, "port"), 2222))
+    authorized_keys = relay_config.pick(args.authorized_keys, None,
+                                        relay_config.get(cfg, SV, "authorized_keys"),
+                                        "~/.ssh/authorized_keys")
+    host_key_path = relay_config.pick(args.host_key, None,
+                                      relay_config.get(cfg, SV, "host_key"),
+                                      "~/.ssh/sshd_lite_host_key")
     S = "client"
     connect = relay_config.pick(args.connect, os.environ.get("SSHGO_RELAY_ADDR"),
                                 relay_config.get(cfg, S, "connect"), None)
+    if args.direct:
+        connect = None
 
-    user = args.user or getpass.getuser()
-    host_key = load_or_create_host_key(args.host_key)
+    user = relay_config.pick(args.user, None, relay_config.get(cfg, SV, "user"),
+                             getpass.getuser())
+    host_key = load_or_create_host_key(host_key_path)
 
     if connect:
         # 反向模式：中继层已用 client_id + token 认证，SSH 层信任即可，不再要用户名/密码
@@ -601,19 +614,24 @@ def main(argv=None) -> None:
         return
 
     # 监听模式：保持原样，仍需密码或公钥
-    password = None
-    if args.password_env:
-        password = os.environ.get(args.password_env)
+    password = relay_config.get(cfg, SV, "password") or None
+    if password == PLACEHOLDER_PASSWORD:
+        password = secrets.token_urlsafe(16)
+        print("=" * 60)
+        print("Password is still the placeholder; generated a random one for this run:")
+        print(f"  user:     {user}")
+        print(f"  password: {password}")
+        print("It changes on restart; set a fixed [server] password in sshgo.conf to keep it.")
+        print("=" * 60, flush=True)
 
-    key_file = os.path.expanduser(args.authorized_keys)
+    key_file = os.path.expanduser(authorized_keys)
     if not os.path.isfile(key_file):
         key_file = None
 
     if not password and not key_file:
         sys.exit(
-            "no login configured: set the environment variable "
-            f"{args.password_env or 'SSHD_LITE_PASSWORD'} or put a public key in "
-            f"{args.authorized_keys}"
+            "no login configured: set [server] password in the config file "
+            f"or put a public key in {authorized_keys}"
         )
 
     auth = Authenticator(user, password, key_file)
@@ -621,12 +639,12 @@ def main(argv=None) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind((args.bind, args.port))
+        sock.bind((bind, port))
     except OSError as exc:
-        sys.exit(f"cannot listen on {args.bind}:{args.port}: {exc}")
+        sys.exit(f"cannot listen on {bind}:{port}: {exc}")
     sock.listen(16)
 
-    LOG.info("sshd_lite listening on %s:%d", args.bind, args.port)
+    LOG.info("sshd_lite listening on %s:%d", bind, port)
     LOG.info("user: %s   shell: %s", user, shell)
     LOG.info("password login: %s", "yes" if password else "no")
     LOG.info("key login: %s", key_file or "no")

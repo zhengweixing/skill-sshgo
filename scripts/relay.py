@@ -26,6 +26,7 @@ import argparse
 import hmac
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -204,6 +205,9 @@ class Relay:
         self._close(sock)
 
 
+PLACEHOLDER_TOKEN = "CHANGE_ME_USE_A_LONG_RANDOM_STRING"
+
+
 def main():
     ap = argparse.ArgumentParser(description="TCP relay for sshd_lite reverse SSH.")
     ap.add_argument("--config", help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
@@ -232,6 +236,14 @@ def main():
     agent_wait = int(agent_wait)
     if not token:
         sys.exit("token required: --token, env SSHGO_RELAY_TOKEN, or [relay] token in config")
+    if token == PLACEHOLDER_TOKEN:
+        token = secrets.token_urlsafe(32)
+        print("=" * 60)
+        print("Token is still the placeholder; generated a random one for this run:")
+        print(f"  {token}")
+        print("Use it for sshd_lite (relay_token) and sshgo (token). It changes on restart;")
+        print("set a fixed [relay] token in sshgo.conf to keep it.")
+        print("=" * 60, flush=True)
     logging.basicConfig(level=getattr(logging, log_level),
                         format="%(asctime)s %(levelname)s %(message)s")
 
