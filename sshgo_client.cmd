@@ -1,5 +1,10 @@
 @echo off
 cd /d "%~dp0"
+call scripts\pyenv.cmd
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
 rem Reverse mode: client dials out to the relay, no port mapping needed.
 rem Auth is by client_id + token only (no SSH password).
 rem Put the token in a config file next to this script, or set SSHGO_RELAY_TOKEN.
