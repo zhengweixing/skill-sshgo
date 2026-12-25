@@ -140,7 +140,7 @@ python3 scripts/sshd_lite.py --config sshgo.conf
 
 ### Windows 启动脚本（无需编译）
 
-目标机需安装 Python 3 和 paramiko（`pip install paramiko`）。把整个仓库（含 `scripts/`）拷到目标机，在 `sshgo.conf` 的 `[server]` 里填好账号密码，然后双击 `sshgo_server.cmd`（直连模式）或 `sshgo_client.cmd`（反向模式）启动。Linux/macOS 用 `./sshgo_server.sh`（直连）或 `./sshgo_client.sh`（反向），需 `pip install paramiko`。
+目标机需安装 Python 3；paramiko 缺失时启动脚本会自动安装（Linux/macOS 装进仓库下的 `.venv`，Windows 用 pip）。把整个仓库（含 `scripts/`）拷到目标机，在 `sshgo.conf` 的 `[server]` 里填好账号密码，然后双击 `sshgo_server.cmd`（直连模式）或 `sshgo_client.cmd`（反向模式）启动。Linux/macOS 用 `./sshgo_server.sh`（直连）或 `./sshgo_client.sh`（反向），
 
 如需目标机不装 Python，可在 Windows 上运行 `build.cmd` 编译出 `dist\sshd_lite.exe`（PyInstaller 必须在 Windows 上构建），再把 `.cmd` 里的 `python scripts\sshd_lite.py` 换成 `dist\sshd_lite.exe`。
 

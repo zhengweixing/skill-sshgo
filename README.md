@@ -81,7 +81,7 @@ Host 青云
 
 ## 4. sshd_lite：直连模式（客户机可被端口映射时）
 
-无管理员权限的小型 SSH 服务端（基于 paramiko），配合 ToDesk/端口映射使用。需先装依赖：`pip install paramiko`。
+无管理员权限的小型 SSH 服务端（基于 paramiko），配合 ToDesk/端口映射使用。启动脚本会自动检测 paramiko，缺失时 Linux/macOS 在仓库下建 `.venv` 并安装，Windows 用 `pip` 安装。
 
 ```bash
 cp sshgo.conf.example sshgo.conf     # 首次：复制模板，按需修改 [server] 段
@@ -106,6 +106,24 @@ sshgo_server.cmd                     # Windows，双击或命令行运行
 - **`password` 保持占位值不改**：每次启动随机生成一个密码，并把 `user`、`password` 打印在屏幕上；重启会变，要固定就改成自己的值。
 - 能力：密码或公钥登录、远程命令、交互 shell、SFTP；首次运行自动生成 host key（`~/.ssh/sshd_lite_host_key`）。
 - 命令行参数（`--bind`、`--port`、`--user` 等）仍可覆盖配置。
+
+### TCP / UDP 转发（纯转发，不经过 SSH）
+
+在 `sshgo.conf` 的 `[forward]` 段写规则，直连模式启动时（`sshgo_server`）一并生效：
+
+```ini
+[forward]
+allow = 10.0.0.0/8, 1.2.3.4          # 允许连入的来源 IP/网段，留空不限制
+web = 0.0.0.0:8080 -> 10.0.0.5:80    # 名字 = 监听 -> 目标
+rdp = 13389 -> 192.168.1.10:3389     # 只写端口则监听 127.0.0.1
+dns = udp:5353 -> 8.8.8.8:53         # 加 udp: 前缀转发 UDP，默认 TCP
+```
+
+- 流量原样转发，**没有认证**。监听 `0.0.0.0` 时务必设 `allow` 并配合防火墙，示例模板默认没有规则。
+- TCP 原样转发字节流，任何基于 TCP 的协议都可以（HTTP(S)、RDP、数据库、SSH 等，TLS 也是透传）。UDP 按来源地址各建一条会话，空闲 60 秒后回收。
+- 目标连不上时断开该连接并记日志，不影响其他规则；端口被占用则启动失败并报哪条规则。
+- 也可单独运行：`python3 scripts/tcp_forward.py --config sshgo.conf`（只用标准库，不需要 paramiko）。
+- 反向模式（`sshgo_client`）不启用转发。
 
 ### 可选：编译成 Windows exe
 
@@ -187,6 +205,7 @@ sshgo <连接名> --get /path/y ./y
 
 ```ini
 [server]   bind, port, user, password, authorized_keys, shell, log_level   # 直连模式（sshgo_server）
+[forward]  allow, <名字> = 监听 -> 目标                                      # 纯 TCP/UDP 转发（随直连模式启动）
 [relay]    bind, port, token, ttl, agent_wait, log_level                   # 中继 relay.py
 [client]   connect, client_id, relay_token, relay_retry                    # 反向模式客户机（sshgo_client）
 [agent]    relay, token                                                    # 我方 sshgo proxy / add-relay
@@ -230,4 +249,5 @@ scripts/
   sshd_lite.py            SSH 服务端（直连 / 反向）
   relay.py                中继
   relay_config.py         配置加载
+  tcp_forward.py          纯 TCP/UDP 转发
 ```
