@@ -2,7 +2,7 @@
 FROM python:3.12-alpine
 
 WORKDIR /app
-COPY relay.py relay_config.py ./
+COPY scripts/relay.py scripts/relay_config.py ./
 
 # 令牌通过环境变量 SSHGO_RELAY_TOKEN 传入，不写进镜像
 EXPOSE 7000
