@@ -42,6 +42,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import relay_config
+import tcp_forward
 
 try:
     import paramiko
@@ -649,6 +650,13 @@ def main(argv=None) -> None:
     LOG.info("password login: %s", "yes" if password else "no")
     LOG.info("key login: %s", key_file or "no")
     LOG.info("host key fingerprint: %s", make_fingerprint(host_key))
+
+    try:
+        fwd_rules, fwd_allow = tcp_forward.load_rules(cfg)
+    except ValueError as exc:
+        sys.exit(f"[forward] config error: {exc}")
+    if fwd_rules:
+        tcp_forward.start(fwd_rules, fwd_allow)
 
     try:
         while True:
