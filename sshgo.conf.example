@@ -1,6 +1,8 @@
 # sshgo 配置文件模板：复制为 sshgo.conf 后填写（sshgo.conf 已被 .gitignore 忽略，不会提交）
 #
-# 整体结构：三个角色，共用同一个 token（相当于暗号）
+# 整体结构：三个角色。中继不保存任何令牌；每台客户机有自己的 token，
+# 我方连某台客户机时出示这台机器的 token，中继核对一致才接通。
+# 我方（sshgo）不用本文件：用 sshgo add-relay 把连接和 token 写进 ~/.ssh/config。
 #
 #   客户机 (sshd_lite) ──主动连出──▶ 中继 (relay，有公网 IP) ◀──连入── 我方 (sshgo)
 #
@@ -8,13 +10,14 @@
 #   [server] 直连模式的 SSH 服务端（sshgo_server 读这段，不经过中继）
 #   [relay]  这台机器跑中继服务
 #   [client] 这台机器是客户机（被远程控制的一方）
-#   [agent]  这台机器是我方（用 sshgo 去连客户机）
 #
-# 下面 relay / client / agent 三段里的 token 必须是同一个值。
-# 生成随机 token： python3 -c "import secrets;print(secrets.token_urlsafe(32))"
-# 中继的 token 保持 CHANGE_ME 开头的占位值时，中继启动会自动生成一个临时 token 并打印出来。
+# 客户机 [client] token 和我方 sshgo add-relay --token 必须是同一个值。
+# 反向模式下这个 token 就相当于那台机器的登录密码，每台机器单独生成：
+#   python3 -c "import secrets;print(secrets.token_urlsafe(32))"
+# 中继会拒绝少于 16 个字符或以 CHANGE_ME 开头的 token。
 #
-# 取值优先级：命令行参数 > 环境变量 > 本文件 > 内置默认值
+# 取值优先级：命令行参数 > 本文件 > 内置默认值（不读环境变量）
+# 各脚本不带 --config 时默认读项目根目录的 sshgo.conf。
 
 
 # ---------- 直连模式服务端（sshgo_server.cmd / sshgo_server.sh 使用）----------
@@ -27,7 +30,7 @@ port = 2222
 # 允许登录的唯一用户名，留空则用当前系统用户名
 user = sshgo_root
 # 登录密码。留空则只能用公钥登录（authorized_keys）。
-# 直连模式不读环境变量，密码只从这里取。明文存放，注意控制文件权限、不要提交。
+# 密码只从这里取。明文存放，注意控制文件权限、不要提交。
 password = CHANGE_ME_USE_A_LONG_RANDOM_STRING
 # 公钥文件，留空用 ~/.ssh/authorized_keys
 authorized_keys =
@@ -57,8 +60,13 @@ allow = 127.0.0.1
 bind = 0.0.0.0
 # 监听端口，需要在防火墙放行
 port = 7000
-# 暗号，客户机和我方都要带上它才能接入
-token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
+# 允许注册（也允许被连接）的客户机 id，正则，每行一条，任意一条匹配即可；
+# 留空表示不限制。建议写成 ^...$ 整串匹配。
+allow_clients =
+    ^customer-win-01$
+    ^customer-linux-\d+$
+# 同时挂起等待的注册总数上限，防止被刷连接
+max_pending = 1000
 # 客户机连上来后，若 N 秒内没人来取就丢弃（秒）
 ttl = 3600
 # 我方连入时，客户机还没到，最多等多少秒
@@ -73,15 +81,7 @@ log_level = INFO
 connect = 1.2.3.4:7000
 # 给这台客户机起个唯一名字，我方靠它找到这台机器
 client_id = customer-win-01
-# 暗号，要和 [relay] 的 token 一致
-relay_token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
+# 这台机器自己的令牌，我方要出示同一个值才能连进来（旧名 relay_token 仍可用）
+token = CHANGE_ME_USE_A_LONG_RANDOM_STRING
 # 断线后每隔多少秒重连一次
 relay_retry = 5
-
-
-# ---------- 我方（运行 sshgo 的机器上用）----------
-[agent]
-# 中继的 地址:端口（和上面 connect 相同）
-relay = 1.2.3.4:7000
-# 暗号，要和 [relay] 的 token 一致
-token = CHANGE_ME_USE_A_LONG_RANDOM_STRING

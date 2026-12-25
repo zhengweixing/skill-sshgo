@@ -90,7 +90,7 @@ cp sshgo.conf.example sshgo.conf     # 首次：复制模板，按需修改 [ser
 sshgo_server.cmd                     # Windows，双击或命令行运行
 ```
 
-等价于 `python3 scripts/sshd_lite.py --direct --config sshgo.conf`。`--direct` 表示强制直连，忽略配置里 `[client]` 的 `connect`。
+等价于 `python3 scripts/sshd_lite.py --direct`。`--direct` 表示强制直连，忽略配置里 `[client]` 的 `connect`。
 
 **直连模式不读环境变量，全部从 `sshgo.conf` 的 `[server]` 段取：**
 
@@ -122,7 +122,7 @@ dns = udp:5353 -> 8.8.8.8:53         # 加 udp: 前缀转发 UDP，默认 TCP
 - 流量原样转发，**没有认证**。监听 `0.0.0.0` 时务必设 `allow` 并配合防火墙，示例模板默认没有规则。
 - TCP 原样转发字节流，任何基于 TCP 的协议都可以（HTTP(S)、RDP、数据库、SSH 等，TLS 也是透传）。UDP 按来源地址各建一条会话，空闲 60 秒后回收。
 - 目标连不上时断开该连接并记日志，不影响其他规则；端口被占用则启动失败并报哪条规则。
-- 也可单独运行：`python3 scripts/tcp_forward.py --config sshgo.conf`（只用标准库，不需要 paramiko）。
+- 也可单独运行：`python3 scripts/tcp_forward.py`（只用标准库，不需要 paramiko）。
 - 反向模式（`sshgo_client`）不启用转发。
 
 ### 可选：编译成 Windows exe
@@ -135,23 +135,24 @@ dns = udp:5353 -> 8.8.8.8:53         # 加 udp: 前缀转发 UDP，默认 TCP
 
 客户机远程工具没有端口映射、也不愿装 frpc 时用这个：客户机**主动拨出**到公网中继 `relay.py`，我方再拨入中继，按 client_id 找到客户机。SSH 协议端到端，中继只转发字节。
 
-**认证只靠 clientid + token**：中继层已用 `client_id` + `token` 完成认证，反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证）。用户名随意填，不要求是真实系统账号。
+**认证只靠 clientid + token**：中继不保存令牌，谁都能连上来；每台客户机用自己的 token 注册，我方拨入时出示同一个 token 才会被接通。哪些 client_id 可以注册由中继的 `[relay] allow_clients`（正则列表）决定。反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证），所以客户机 token 就相当于那台机器的登录密码。
 
 ### 5.1 公网机器启动中继
 
 ```bash
-python3 scripts/relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
+python3 scripts/relay.py --bind 0.0.0.0 --port 7000 --allow-client '^surface$' --allow-client '^customer-win-\d+$'
 ```
 
-- 令牌也可由 `SSHGO_RELAY_TOKEN` 或 `sshgo.conf` 的 `[relay] token` 提供；客户机和中继必须用同一个。
-- 令牌若还是占位值 `CHANGE_ME_USE_A_LONG_RANDOM_STRING`，中继启动时会随机生成一个并打印在控制台；重启会变，客户机和我方要填这个打印出来的值。
-- Docker：`docker build -t sshgo-relay .`，运行 `docker run -d -p 7000:7000 -e SSHGO_RELAY_TOKEN='<令牌>' sshgo-relay`（在仓库根目录构建）。
-- 用强随机值，尽量用防火墙把 7000 端口限制到已知来源 IP。
+- `allow_clients` / `--allow-client`：允许注册（也允许被连接）的 client_id 正则，任意一条匹配即可，建议写 `^...$`；留空不限制（启动日志会警告）。不匹配的连接回 `ERR client not allowed`。
+- 中继拒绝少于 16 个字符或以 `CHANGE_ME` 开头的客户机 token；同一 id 用不同 token 抢注接不到真机器，也挤不掉它。
+- `max_pending`（默认 1000）：挂起注册总数上限，防止被刷连接。
+- Docker：在仓库根目录 `docker build -t sshgo-relay .`，把 `sshgo.conf` 挂进容器运行：`docker run -d --name sshgo-relay --restart unless-stopped -p 7000:7000 -v "$PWD/sshgo.conf:/app/sshgo.conf:ro" sshgo-relay`。端口、allow_clients 等都取自 `[relay]` 段，`-p` 要和 `[relay] port` 一致；改配置后 `docker restart sshgo-relay` 生效。
+- 尽量用防火墙把 7000 端口限制到已知来源 IP。
 - 建议用 systemd/nohup/supervisor 常驻。
 
 ### 5.2 客户机启动反向模式
 
-用脚本（读 `sshgo.conf` 的 `[client]` 段，没有配置文件时用脚本里的占位兜底值，部署前要改）：
+用脚本（读 `sshgo.conf` 的 `[client]` 段，没有配置文件会报错退出）：
 
 ```bash
 ./sshgo_client.sh        # Linux/macOS
@@ -161,12 +162,7 @@ sshgo_client.cmd         # Windows
 或直接命令行：
 
 ```bash
-# Windows cmd
-set SSHGO_RELAY_TOKEN=<令牌>
-python scripts/sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
-
-# macOS/Linux
-SSHGO_RELAY_TOKEN=<令牌> python3 scripts/sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
+python3 scripts/sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID> --relay-token '<这台机器的令牌>'
 ```
 
 - 不需要密码、不需要 `--user`（用户名随意，认证只靠 clientid + token）。
@@ -177,11 +173,24 @@ SSHGO_RELAY_TOKEN=<令牌> python3 scripts/sshd_lite.py --connect <中继IP>:700
 
 ```bash
 sshgo add-relay <连接名> --client-id <客户机ID> \
-  --relay <中继IP>:7000 --user <任意用户名> --no-password --token '<令牌>'
+  --relay <中继IP>:7000 --user <任意用户名> --no-password --token '<客户机的令牌>'
 ```
 
 - 反向模式无需密码，用 `--no-password`；`--user` 随便填（`none` 认证不校验用户名）。
-- 写入一个 Host 块，内部用 `ProxyCommand sshgo proxy <客户机ID> --relay ...`，令牌写在 `# sshgo-env: SSHGO_RELAY_TOKEN=`，由 sshgo 注入环境、不进命令行。
+
+写入的 Host 块形如：
+
+```
+Host surface-relay
+    # sshgo-token: <客户机的令牌>
+    HostName surface
+    User any
+    ProxyCommand sshgo proxy surface --relay <中继IP>:7000 --host surface-relay
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+```
+
+令牌写在 `# sshgo-token:` 注释里（和 `sshgo-password` 一样，ssh 会忽略），不出现在命令行和进程列表；`sshgo proxy` 运行时按 `--host` 的连接名回到 `~/.ssh/config` 读取。我方不需要 `sshgo.conf`。
 
 ### 5.4 我方使用（和原来一样）
 
@@ -191,42 +200,40 @@ sshgo <连接名> --put ./x /path/x
 sshgo <连接名> --get /path/y ./y
 ```
 
-`sshgo proxy <client_id> --relay <host:port> [--token T] [--config F]` 是给 ssh 内部用的 ProxyCommand，不必手动调用。
+`sshgo proxy <client_id> --relay <host:port> [--host 连接名] [--token T]` 是给 ssh 内部用的 ProxyCommand，不必手动调用。
 
 ---
 
 ## 6. 配置文件 sshgo.conf
 
-所有脚本读同一份 INI 配置，优先级 **命令行参数 > 环境变量 > 配置文件 > 内置默认**（直连模式的 `[server]` 例外：不读环境变量）。
+中继、客户机（sshd_lite）和端口转发读同一份 INI 配置，优先级 **命令行参数 > 配置文件 > 内置默认**，不读环境变量。
 
 - 模板：`sshgo.conf.example`，用 `cp sshgo.conf.example sshgo.conf` 生成本地配置。`sshgo.conf` 已被 `.gitignore` 忽略，不会提交。
-- 位置：启动脚本读仓库根目录的 `sshgo.conf`；直接运行 `scripts/*.py` 且不带 `--config` 时，默认读 `~/.ssh/sshgo_relay.conf`，或用环境变量 `SSHGO_RELAY_CONFIG` 指定。
-- 环境变量兜底（反向模式 / 中继 / 我方）：`SSHGO_RELAY_CONFIG`（配置路径）、`SSHGO_RELAY_TOKEN`（令牌）、`SSHGO_RELAY_ADDR`（中继 host:port）、`SSHGO_CLIENT_ID`（客户机 id）。
+- 位置：默认读仓库根目录（`scripts/` 的上一级）的 `sshgo.conf`，可用 `--config` 指定其他文件。
 
 ```ini
 [server]   bind, port, user, password, authorized_keys, shell, log_level   # 直连模式（sshgo_server）
 [forward]  allow, <名字> = 监听 -> 目标                                      # 纯 TCP/UDP 转发（随直连模式启动）
-[relay]    bind, port, token, ttl, agent_wait, log_level                   # 中继 relay.py
-[client]   connect, client_id, relay_token, relay_retry                    # 反向模式客户机（sshgo_client）
-[agent]    relay, token                                                    # 我方 sshgo proxy / add-relay
+[relay]    bind, port, allow_clients, ttl, agent_wait, max_pending, log_level  # 中继 relay.py
+[client]   connect, client_id, token, relay_retry                              # 反向模式客户机（sshgo_client）
 ```
 
-只填你这台机器扮演的角色那一段。`[relay]`、`[client]`、`[agent]` 三段的 token 必须是同一个值。用配置文件后命令可简化为：
+只填你这台机器扮演的角色那一段。我方（sshgo）不读这个文件，连接和令牌都在 `~/.ssh/config`；客户机 `[client] token` 要和我方 `add-relay --token` 相同，中继不需要令牌。用配置文件后命令可简化为：
 
 ```bash
-python3 scripts/relay.py --config sshgo.conf                              # 中继端
-python3 scripts/sshd_lite.py --config sshgo.conf                          # 客户机反向模式
-python3 scripts/sshd_lite.py --direct --config sshgo.conf                 # 直连模式
-sshgo add-relay <名称> --user any --no-password --config sshgo.conf       # 我方
+python3 scripts/relay.py                                                  # 中继端
+python3 scripts/sshd_lite.py                                              # 客户机反向模式
+python3 scripts/sshd_lite.py --direct                                     # 直连模式
+sshgo add-relay <名称> --client-id <id> --relay <host:port> --token <令牌> --user any --no-password   # 我方
 ```
 
 ---
 
 ## 7. 安全注意
 
-- 中继令牌是共享密钥：任何人拿到都能冒充客户机注册或冒充我方连接，务必用强随机值、别外泄。
+- 每台客户机的 token 就是它的登录凭据：拿到某台机器 token 的人就能连进那台机器。每台单独生成强随机值、别外泄；中继用 `allow_clients` 限定可注册的 id。
 - 中继部署在公网，建议限制来源 IP；客户机只主动拨出，不需开放入站端口、不需端口映射。
-- 令牌写在 `~/.ssh/config`（权限 600），和客户机登录密码一样，不要提交到仓库。
+- 客户机令牌写在它的 `sshgo.conf`，我方令牌写在 `~/.ssh/config`；两个文件都要权限 600，不要提交到仓库。
 - 端到端已验证：注册 → 配对 → SSH 认证 → 执行命令 → 返回输出，多轮重连，错误令牌拒绝，以及全配置驱动。
 
 ---

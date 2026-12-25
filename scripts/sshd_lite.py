@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -550,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-level",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--config",
-                        help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
+                        help="INI config file (default: sshgo.conf in the project root)")
     parser.add_argument("--direct", action="store_true",
                         help="force direct (listening) mode; ignore [client] connect in the config")
     parser.add_argument("--connect", metavar="HOST:PORT",
@@ -559,10 +560,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--client-id",
                         help="id to register with the relay (default: this hostname)")
     parser.add_argument("--relay-token",
-                        help="shared relay token (default: env SSHGO_RELAY_TOKEN)")
+                        help="this machine's token; agents must present it (default: [client] token)")
     parser.add_argument("--relay-retry", type=int,
                         help="seconds before reconnecting to the relay (default: 5)")
     return parser
+
+
+def enable_keepalive(sock: socket.socket, idle: int = 60, interval: int = 10, count: int = 3) -> None:
+    """TCP keepalive so a silently dropped relay connection is noticed (NAT / restart)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if IS_WIN and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle * 1000, interval * 1000))
+            return
+        for name, value in (("TCP_KEEPIDLE", idle), ("TCP_KEEPALIVE", idle),
+                            ("TCP_KEEPINTVL", interval), ("TCP_KEEPCNT", count)):
+            opt = getattr(socket, name, None)
+            if opt is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+    except OSError:
+        pass
 
 
 def serve_reverse(relay_host: str, relay_port: int, client_id: str, token: str,
@@ -581,6 +598,13 @@ def serve_reverse(relay_host: str, relay_port: int, client_id: str, token: str,
                 time.sleep(retry)
                 continue
             LOG.info("registered as %s, waiting for an agent ...", client_id)
+            # Don't start the SSH handshake until the agent is actually bridged:
+            # paramiko gives up after ~15s without a client banner, which made the
+            # client drop and re-register every 20s. The agent's SSH client sends its
+            # banner first, so the socket becomes readable once someone attaches
+            # (or on EOF/error if the relay goes away; keepalive catches dead links).
+            enable_keepalive(sock)
+            select.select([sock], [], [])
             # Reuse the exact same SSH server logic over the paired socket.
             serve_client(sock, (relay_host, relay_port), host_key, auth, shell)
             LOG.info("session ended, re-registering")
@@ -599,31 +623,31 @@ def main(argv=None) -> None:
     args = build_parser().parse_args(argv)
     cfg = relay_config.load(args.config)
     SV = "server"
-    log_level = relay_config.pick(args.log_level, None,
+    log_level = relay_config.pick(args.log_level,
                                   relay_config.get(cfg, SV, "log_level"), "INFO")
     logging.basicConfig(
         level=getattr(logging, log_level),
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    shell = relay_config.pick(args.shell, None, relay_config.get(cfg, SV, "shell"), "auto")
+    shell = relay_config.pick(args.shell, relay_config.get(cfg, SV, "shell"), "auto")
     if shell == "auto":
         shell = "powershell" if IS_WIN else "bash"
-    bind = relay_config.pick(args.bind, None, relay_config.get(cfg, SV, "bind"), "127.0.0.1")
-    port = int(relay_config.pick(args.port, None, relay_config.get(cfg, SV, "port"), 2222))
-    authorized_keys = relay_config.pick(args.authorized_keys, None,
+    bind = relay_config.pick(args.bind, relay_config.get(cfg, SV, "bind"), "127.0.0.1")
+    port = int(relay_config.pick(args.port, relay_config.get(cfg, SV, "port"), 2222))
+    authorized_keys = relay_config.pick(args.authorized_keys,
                                         relay_config.get(cfg, SV, "authorized_keys"),
                                         "~/.ssh/authorized_keys")
-    host_key_path = relay_config.pick(args.host_key, None,
+    host_key_path = relay_config.pick(args.host_key,
                                       relay_config.get(cfg, SV, "host_key"),
                                       "~/.ssh/sshd_lite_host_key")
     S = "client"
-    connect = relay_config.pick(args.connect, os.environ.get("SSHGO_RELAY_ADDR"),
+    connect = relay_config.pick(args.connect,
                                 relay_config.get(cfg, S, "connect"), None)
     if args.direct:
         connect = None
 
-    user = relay_config.pick(args.user, None, relay_config.get(cfg, SV, "user"),
+    user = relay_config.pick(args.user, relay_config.get(cfg, SV, "user"),
                              getpass.getuser())
     host_key = load_or_create_host_key(host_key_path)
 
@@ -632,14 +656,16 @@ def main(argv=None) -> None:
         host, sep, port_text = connect.rpartition(":")
         if not sep or not port_text.isdigit():
             sys.exit("--connect must be HOST:PORT, e.g. 1.2.3.4:7000")
-        client_id = relay_config.pick(args.client_id, os.environ.get("SSHGO_CLIENT_ID"),
+        client_id = relay_config.pick(args.client_id,
                                       relay_config.get(cfg, S, "client_id"), socket.gethostname())
-        relay_token = relay_config.pick(args.relay_token, os.environ.get("SSHGO_RELAY_TOKEN"),
-                                        relay_config.get(cfg, S, "relay_token"), None)
-        retry = relay_config.pick(args.relay_retry, None,
+        # [client] token; relay_token is the old key name, still accepted
+        relay_token = relay_config.pick(args.relay_token,
+                                        relay_config.get(cfg, S, "token")
+                                        or relay_config.get(cfg, S, "relay_token"), None)
+        retry = relay_config.pick(args.relay_retry,
                                   relay_config.get(cfg, S, "relay_retry"), 5)
         if not relay_token:
-            sys.exit("relay token required: --relay-token, env SSHGO_RELAY_TOKEN, or [client] relay_token")
+            sys.exit("token required: --relay-token or [client] token in config")
         auth = Authenticator(user, None, None, trust=True)
         LOG.info("reverse mode: relay %s:%s  id: %s  (auth: relay-trusted, no SSH password)",
                  host, port_text, client_id)

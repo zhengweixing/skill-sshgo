@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Shared config loader for the sshgo reverse relay.
+"""Shared config loader for sshgo.conf (relay / sshd_lite / tcp_forward).
 
-Config file is INI. Default path: env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf.
+Config file is INI. Default path: sshgo.conf in the project root (the parent of
+scripts/); override with --config. Environment variables are not read.
 
 Sections / keys (all optional):
-  [relay]   bind, port, token, ttl, agent_wait, log_level
-  [client]  connect, client_id, relay_token, relay_retry
-  [agent]   relay, token
+  [server]  bind, port, user, password, authorized_keys, host_key, shell, log_level
+  [forward] allow, <name> = listen -> target
+  [relay]   bind, port, allow_clients, ttl, agent_wait, max_pending, log_level
+  [client]  connect, client_id, token, relay_retry
 
-Priority for every value: CLI flag > environment variable > config file > built-in default.
-Environment variables:
-  SSHGO_RELAY_CONFIG   path to config file
-  SSHGO_RELAY_TOKEN    shared token
-  SSHGO_RELAY_ADDR     relay host:port
-  SSHGO_CLIENT_ID      client id
+The agent side (sshgo) does not use this file: relay connections live in
+~/.ssh/config (ProxyCommand + "# sshgo-token:" comment), see sshgo add-relay.
+
+Priority for every value: CLI flag > config file > built-in default.
 """
 
 import configparser
 import os
 
-DEFAULT_PATH = "~/.ssh/sshgo_relay.conf"
+DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sshgo.conf")
 
 
 def path():
-    return os.path.expanduser(os.environ.get("SSHGO_RELAY_CONFIG") or DEFAULT_PATH)
+    return DEFAULT_PATH
 
 
 def load(path_override=None):
-    p = os.path.expanduser(path_override) if path_override else path()
+    p = os.path.abspath(os.path.expanduser(path_override)) if path_override else path()
     cfg = configparser.ConfigParser()
     if os.path.isfile(p):
         cfg.read(p, encoding="utf-8")
@@ -42,9 +42,9 @@ def get(cfg, section, key, default=None):
         return default
 
 
-def pick(cli, env, cfg_val, default):
-    """First non-empty value wins: CLI > env > config file > default."""
-    for value in (cli, env, cfg_val):
+def pick(cli, cfg_val, default):
+    """First non-empty value wins: CLI > config file > default."""
+    for value in (cli, cfg_val):
         if value is not None and value != "":
             return value
     return default

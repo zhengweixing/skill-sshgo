@@ -15,9 +15,11 @@ Protocol - one newline-terminated line, then raw bytes:
   relay  -> agent:  OK\\n / ERR <msg>\\n      (paired / failed)
   after OK, both sockets are piped in both directions until either closes.
 
-Token is shared: both roles must present it (from --token or env
-SSHGO_RELAY_TOKEN). Use a strong random value and firewall the relay port to
-known addresses where possible.
+The relay holds no secret. Each client registers with its own token, and an agent
+is paired only if it presents the same token for that id. Which ids may register
+(and be reached) is limited by [relay] allow_clients, a list of regexes. sshd_lite
+trusts the relay in reverse mode, so a client token is effectively that machine's
+login password: use a long random value per machine.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import argparse
 import hmac
 import logging
 import os
-import secrets
+import re
 import socket
 import sys
 import threading
@@ -69,48 +71,82 @@ def set_keepalive(sock):
         pass
 
 
+MIN_TOKEN_LEN = 16
+PLACEHOLDER_PREFIX = "CHANGE_ME"
+
+
 class Relay:
-    def __init__(self, token, ttl, agent_wait):
-        self.token = token
+    def __init__(self, ttl, agent_wait, allow, max_pending):
         self.ttl = ttl
         self.agent_wait = agent_wait
-        self.pending = {}   # id -> [(socket, registered_at)]
+        self.allow = allow              # list of compiled regexes; empty = any id
+        self.max_pending = max_pending
+        self.pending = {}               # id -> [(socket, registered_at, token)]
         self.lock = threading.Lock()
+
+    def allowed(self, cid):
+        return not self.allow or any(p.search(cid) for p in self.allow)
 
     def _purge(self):
         now = time.time()
         with self.lock:
             for cid, items in list(self.pending.items()):
                 kept = []
-                for sock, ts in items:
-                    if now - ts > self.ttl:
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
+                for item in items:
+                    if now - item[1] > self.ttl:
+                        self._close(item[0])
                     else:
-                        kept.append((sock, ts))
+                        kept.append(item)
                 if kept:
                     self.pending[cid] = kept
                 else:
                     self.pending.pop(cid, None)
 
-    def _take(self, cid):
+    def _register(self, cid, sock, token):
+        """Add a registration. An older one with the same id + token is a connection
+        the client has already dropped (it keeps only one open), so close it.
+        Registrations with other tokens are left alone, so squatting an id can't
+        push the real machine out."""
+        stale = []
         with self.lock:
-            items = self.pending.get(cid)
-            if not items:
-                return None
-            sock, _ts = items.pop(0)
-            if not items:
-                self.pending.pop(cid, None)
-            return sock
+            total = sum(len(v) for v in self.pending.values())
+            items = self.pending.setdefault(cid, [])
+            keep = []
+            for item in items:
+                if hmac.compare_digest(item[2], token):
+                    stale.append(item[0])
+                else:
+                    keep.append(item)
+            if total - len(stale) >= self.max_pending:
+                self.pending[cid] = items
+                if not items:
+                    self.pending.pop(cid, None)
+                return False
+            keep.append((sock, time.time(), token))
+            self.pending[cid] = keep
+        for old in stale:
+            self._close(old)
+        return True
 
-    def _take_wait(self, cid):
-        """Pop a waiting client, giving a just-disconnected client time to re-register."""
+    def _take(self, cid, token):
+        """Pop the newest registration for cid whose token matches."""
+        with self.lock:
+            items = self.pending.get(cid) or []
+            for i in range(len(items) - 1, -1, -1):
+                if hmac.compare_digest(items[i][2], token):
+                    sock = items.pop(i)[0]
+                    if not items:
+                        self.pending.pop(cid, None)
+                    return sock
+        return None
+
+    def _take_wait(self, cid, token):
+        """Wait up to agent_wait for a matching client (it may be re-registering).
+        A wrong token also just waits and fails, so guessing is slow."""
         deadline = time.time() + self.agent_wait
         while True:
             self._purge()
-            sock = self._take(cid)
+            sock = self._take(cid, token)
             if sock is not None:
                 return sock
             if time.time() >= deadline:
@@ -128,25 +164,33 @@ class Relay:
             self._reply_close(sock, "ERR bad request")
             return
         verb, cid, token = parts
-        if not hmac.compare_digest(token, self.token):
-            self._reply_close(sock, "ERR bad token")
-            LOG.warning("bad token from %s", addr)
+        if not self.allowed(cid):
+            self._reply_close(sock, "ERR client not allowed")
+            LOG.warning("%s for %s rejected: id not in allow_clients (from %s)",
+                        verb.lower(), cid, addr)
             return
 
         self._purge()
         if verb == "CLIENT":
-            with self.lock:
-                self.pending.setdefault(cid, []).append((sock, time.time()))
+            if len(token) < MIN_TOKEN_LEN or token.startswith(PLACEHOLDER_PREFIX):
+                self._reply_close(sock, f"ERR weak token (need {MIN_TOKEN_LEN}+ chars, not a placeholder)")
+                LOG.warning("client %s rejected: weak token (from %s)", cid, addr)
+                return
+            if not self._register(cid, sock, token):
+                self._reply_close(sock, "ERR relay full")
+                LOG.warning("client %s rejected: %d pending registrations (from %s)",
+                            cid, self.max_pending, addr)
+                return
             send_line(sock, "OK")
             LOG.info("client registered: %s from %s", cid, addr)
             # leave the socket open; the bridge owns it once an agent attaches
             return
 
         # AGENT
-        client = self._take_wait(cid)
+        client = self._take_wait(cid, token)
         if client is None:
             self._reply_close(sock, "ERR no client online")
-            LOG.info("agent for %s: no client online", cid)
+            LOG.info("agent for %s: no matching client online (from %s)", cid, addr)
             return
         send_line(sock, "OK")
         LOG.info("paired agent %s with client %s", addr, cid)
@@ -205,49 +249,58 @@ class Relay:
         self._close(sock)
 
 
-PLACEHOLDER_TOKEN = "CHANGE_ME_USE_A_LONG_RANDOM_STRING"
+def parse_allow(values):
+    """Regex list from config lines and/or repeated CLI flags. Blank/# lines skipped."""
+    pats = []
+    for value in values:
+        for line in (value or "").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                try:
+                    pats.append(re.compile(line))
+                except re.error as exc:
+                    sys.exit(f"bad allow_clients regex {line!r}: {exc}")
+    return pats
 
 
 def main():
     ap = argparse.ArgumentParser(description="TCP relay for sshd_lite reverse SSH.")
-    ap.add_argument("--config", help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
+    ap.add_argument("--config", help="INI config file (default: sshgo.conf in the project root)")
     ap.add_argument("--bind", help="listen address (default 0.0.0.0)")
     ap.add_argument("--port", type=int, help="listen port (default 7000)")
-    ap.add_argument("--token", help="shared token (default env SSHGO_RELAY_TOKEN)")
+    ap.add_argument("--allow-client", action="append", metavar="REGEX",
+                    help="client id allowed to register (regex, repeatable; "
+                         "default: [relay] allow_clients, empty = any id)")
     ap.add_argument("--ttl", type=int, help="discard a waiting client after N seconds (default 3600)")
     ap.add_argument("--agent-wait", type=int,
                     help="seconds an agent waits for a client to (re)register (default 15)")
+    ap.add_argument("--max-pending", type=int,
+                    help="max waiting registrations in total (default 1000)")
     ap.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = ap.parse_args()
 
     cfg = relay_config.load(args.config)
     S = "relay"
-    bind = relay_config.pick(args.bind, None, relay_config.get(cfg, S, "bind"), "0.0.0.0")
-    port = relay_config.pick(args.port, None, relay_config.get(cfg, S, "port"), 7000)
-    token = relay_config.pick(args.token, os.environ.get("SSHGO_RELAY_TOKEN"),
-                              relay_config.get(cfg, S, "token"), None)
-    ttl = relay_config.pick(args.ttl, None, relay_config.get(cfg, S, "ttl"), 3600)
-    agent_wait = relay_config.pick(args.agent_wait, None,
-                                   relay_config.get(cfg, S, "agent_wait"), 15)
-    log_level = relay_config.pick(args.log_level, None,
+    bind = relay_config.pick(args.bind, relay_config.get(cfg, S, "bind"), "0.0.0.0")
+    port = int(relay_config.pick(args.port, relay_config.get(cfg, S, "port"), 7000))
+    allow = parse_allow(args.allow_client or [relay_config.get(cfg, S, "allow_clients")])
+    ttl = int(relay_config.pick(args.ttl, relay_config.get(cfg, S, "ttl"), 3600))
+    agent_wait = int(relay_config.pick(args.agent_wait,
+                                       relay_config.get(cfg, S, "agent_wait"), 15))
+    max_pending = int(relay_config.pick(args.max_pending,
+                                        relay_config.get(cfg, S, "max_pending"), 1000))
+    log_level = relay_config.pick(args.log_level,
                                   relay_config.get(cfg, S, "log_level"), "INFO")
-    port = int(port)
-    ttl = int(ttl)
-    agent_wait = int(agent_wait)
-    if not token:
-        sys.exit("token required: --token, env SSHGO_RELAY_TOKEN, or [relay] token in config")
-    if token == PLACEHOLDER_TOKEN:
-        token = secrets.token_urlsafe(32)
-        print("=" * 60)
-        print("Token is still the placeholder; generated a random one for this run:")
-        print(f"  {token}")
-        print("Use it for sshd_lite (relay_token) and sshgo (token). It changes on restart;")
-        print("set a fixed [relay] token in sshgo.conf to keep it.")
-        print("=" * 60, flush=True)
     logging.basicConfig(level=getattr(logging, log_level),
                         format="%(asctime)s %(levelname)s %(message)s")
+    if relay_config.get(cfg, S, "token"):
+        LOG.warning("[relay] token is no longer used (each client has its own token); ignoring it")
+    if allow:
+        LOG.info("allow_clients: %s", ", ".join(p.pattern for p in allow))
+    else:
+        LOG.warning("allow_clients is empty: any client id may register")
 
-    relay = Relay(token, ttl, agent_wait)
+    relay = Relay(ttl, agent_wait, allow, max_pending)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:

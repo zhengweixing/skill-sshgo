@@ -221,7 +221,7 @@ def start(rules, allow):
 
 def main():
     ap = argparse.ArgumentParser(description="Plain TCP/UDP forwarder driven by [forward] in the config.")
-    ap.add_argument("--config", help="INI config file (default env SSHGO_RELAY_CONFIG or ~/.ssh/sshgo_relay.conf)")
+    ap.add_argument("--config", help="INI config file (default: sshgo.conf in the project root)")
     ap.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = ap.parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level),
