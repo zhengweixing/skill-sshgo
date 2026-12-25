@@ -298,6 +298,42 @@ class SftpHandle(paramiko.SFTPHandle):
             return paramiko.SFTPServer.convert_errno(exc.errno)
 
 
+    def chattr(self, attr):
+        # fsetstat on an open handle (scp/sftp set mode and mtime after an upload)
+        try:
+            f = self.writefile or self.readfile
+            path = getattr(self, "filename", None)
+            if attr.st_size is not None and self.writefile:
+                self.writefile.flush()
+                os.ftruncate(self.writefile.fileno(), attr.st_size)
+            if path:
+                if attr.st_mode is not None:
+                    os.chmod(path, attr.st_mode)
+                if attr.st_atime is not None or attr.st_mtime is not None:
+                    st = os.fstat(f.fileno()) if f else os.stat(path)
+                    os.utime(path, (
+                        attr.st_atime if attr.st_atime is not None else st.st_atime,
+                        attr.st_mtime if attr.st_mtime is not None else st.st_mtime,
+                    ))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+
+class SftpSubsystem(paramiko.SFTPServer):
+    """paramiko closes the channel without an exit status, which makes OpenSSH's
+    scp (sftp mode) report failure even though the transfer worked. Send status 0."""
+
+    def start_subsystem(self, name, transport, channel):
+        try:
+            super().start_subsystem(name, transport, channel)
+        finally:
+            try:
+                channel.send_exit_status(0)
+            except Exception:
+                pass
+
+
 class SftpServer(paramiko.SFTPServerInterface):
     def _local(self, path: str) -> str:
         return local_path(path)
@@ -482,7 +518,7 @@ def serve_client(client: socket.socket, addr, host_key, auth, shell) -> None:
     LOG.info("%s connected", peer)
     transport = paramiko.Transport(client)
     transport.add_server_key(host_key)
-    transport.set_subsystem_handler("sftp", paramiko.SFTPServer, SftpServer)
+    transport.set_subsystem_handler("sftp", SftpSubsystem, SftpServer)
     try:
         transport.start_server(server=SshLiteServer(auth, shell))
     except (paramiko.SSHException, EOFError, OSError) as exc:
