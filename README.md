@@ -7,10 +7,10 @@
 ## 1. 安装
 
 ```bash
-python3 /Users/kenneth/.agents/skills/skill-sshgo/sshgo.py install
+python3 scripts/sshgo.py install
 ```
 
-生成启动脚本 `~/.local/bin/sshgo`（指向本目录的 `sshgo.py`）。移动仓库后需重新执行一次。卸载：`sshgo uninstall`。
+生成启动脚本 `~/.local/bin/sshgo`（指向本目录的 `scripts/sshgo.py`）。移动仓库后需重新执行一次。卸载：`sshgo uninstall`。
 依赖：`python3`、`ssh`、`scp`；有密码的主机还需要 `sshpass`。
 
 ```bash
@@ -79,22 +79,37 @@ Host 青云
 
 ---
 
-## 4. sshd_lite：监听模式（客户机可被端口映射时）
+## 4. sshd_lite：直连模式（客户机可被端口映射时）
 
-无管理员权限的小型 SSH 服务端（基于 paramiko），配合 ToDesk/端口映射使用。
+无管理员权限的小型 SSH 服务端（基于 paramiko），配合 ToDesk/端口映射使用。需先装依赖：`pip install paramiko`。
 
 ```bash
-# Windows cmd
-set SSHD_LITE_PASSWORD=密码
-python sshd_lite.py --bind 127.0.0.1 --port 2222 --user <Windows用户名>
+cp sshgo.conf.example sshgo.conf     # 首次：复制模板，按需修改 [server] 段
 
-# macOS/Linux
-SSHD_LITE_PASSWORD=密码 python3 sshd_lite.py --port 2222
+./sshgo_server.sh                    # Linux/macOS
+sshgo_server.cmd                     # Windows，双击或命令行运行
 ```
 
-能力：密码登录（环境变量 `SSHD_LITE_PASSWORD`）或公钥登录（`~/.ssh/authorized_keys`）、远程命令、交互 shell、SFTP；首次运行自动生成 host key。
+等价于 `python3 scripts/sshd_lite.py --direct --config sshgo.conf`。`--direct` 表示强制直连，忽略配置里 `[client]` 的 `connect`。
 
-打包成 Windows 独立 exe（必须在 Windows 上用 PyInstaller 构建）：把 `sshd_lite.py`、`build_sshd_lite_windows.cmd` 放同一目录，双击 `build_sshd_lite_windows.cmd`，产物在 `dist\sshd_lite.exe`。
+**直连模式不读环境变量，全部从 `sshgo.conf` 的 `[server]` 段取：**
+
+| 配置项 | 说明 | 默认 |
+|---|---|---|
+| `bind` / `port` | 监听地址 / 端口 | `127.0.0.1` / `2222` |
+| `user` | 允许登录的唯一用户名 | 当前系统用户名 |
+| `password` | 登录密码；留空则只能用公钥 | `CHANGE_ME_USE_A_LONG_RANDOM_STRING` |
+| `authorized_keys` | 公钥文件 | `~/.ssh/authorized_keys` |
+| `shell` | `auto`/`powershell`/`cmd`/`bash`/`sh` | `auto` |
+| `log_level` | 日志级别 | `INFO` |
+
+- **`password` 保持占位值不改**：每次启动随机生成一个密码，并把 `user`、`password` 打印在屏幕上；重启会变，要固定就改成自己的值。
+- 能力：密码或公钥登录、远程命令、交互 shell、SFTP；首次运行自动生成 host key（`~/.ssh/sshd_lite_host_key`）。
+- 命令行参数（`--bind`、`--port`、`--user` 等）仍可覆盖配置。
+
+### 可选：编译成 Windows exe
+
+目标机不想装 Python 时，在 **Windows** 上双击 `build.cmd`（PyInstaller 不能跨平台），产物 `dist\sshd_lite.exe`；再把两个 `.cmd` 里的 `python scripts\sshd_lite.py` 换成 `dist\sshd_lite.exe`。
 
 ---
 
@@ -102,30 +117,41 @@ SSHD_LITE_PASSWORD=密码 python3 sshd_lite.py --port 2222
 
 客户机远程工具没有端口映射、也不愿装 frpc 时用这个：客户机**主动拨出**到公网中继 `relay.py`，我方再拨入中继，按 client_id 找到客户机。SSH 协议端到端，中继只转发字节。
 
-**认证只靠 clientid + token**：中继层已用 `client_id` + `token` 完成认证，反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证），不再需要 `SSHD_LITE_PASSWORD`。用户名随意填，不要求是真实系统账号。
+**认证只靠 clientid + token**：中继层已用 `client_id` + `token` 完成认证，反向模式下 sshd_lite 信任中继、接受任意用户名且无需密码（SSH `none` 认证）。用户名随意填，不要求是真实系统账号。
 
 ### 5.1 公网机器启动中继
 
 ```bash
-python3 relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
+python3 scripts/relay.py --bind 0.0.0.0 --port 7000 --token '<强随机令牌>'
 ```
 
-- 令牌也可由 `SSHGO_RELAY_TOKEN` 提供；客户机和中继必须用同一个。
+- 令牌也可由 `SSHGO_RELAY_TOKEN` 或 `sshgo.conf` 的 `[relay] token` 提供；客户机和中继必须用同一个。
+- 令牌若还是占位值 `CHANGE_ME_USE_A_LONG_RANDOM_STRING`，中继启动时会随机生成一个并打印在控制台；重启会变，客户机和我方要填这个打印出来的值。
+- Docker：`docker build -t sshgo-relay .`，运行 `docker run -d -p 7000:7000 -e SSHGO_RELAY_TOKEN='<令牌>' sshgo-relay`（在仓库根目录构建）。
 - 用强随机值，尽量用防火墙把 7000 端口限制到已知来源 IP。
 - 建议用 systemd/nohup/supervisor 常驻。
 
 ### 5.2 客户机启动反向模式
 
+用脚本（读 `sshgo.conf` 的 `[client]` 段，没有配置文件时用脚本里的占位兜底值，部署前要改）：
+
+```bash
+./sshgo_client.sh        # Linux/macOS
+sshgo_client.cmd         # Windows
+```
+
+或直接命令行：
+
 ```bash
 # Windows cmd
 set SSHGO_RELAY_TOKEN=<令牌>
-python sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
+python scripts/sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 
 # macOS/Linux
-SSHGO_RELAY_TOKEN=<令牌> python3 sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
+SSHGO_RELAY_TOKEN=<令牌> python3 scripts/sshd_lite.py --connect <中继IP>:7000 --client-id <客户机ID>
 ```
 
-- 不需要 `SSHD_LITE_PASSWORD`、不需要 `--user`（用户名随意，认证只靠 clientid + token）。
+- 不需要密码、不需要 `--user`（用户名随意，认证只靠 clientid + token）。
 - `--client-id` 默认本机 hostname，同一中继上要唯一；断线自动重连（`--relay-retry` 秒，默认 5）。
 - shell、SFTP 与监听模式一致。
 
@@ -151,36 +177,29 @@ sshgo <连接名> --get /path/y ./y
 
 ---
 
-## 6. 配置（地址/端口/id/令牌全部可配，无硬编码）
+## 6. 配置文件 sshgo.conf
 
-三个脚本读同一份 INI 配置，优先级 **命令行参数 > 环境变量 > 配置文件 > 内置默认**：
+所有脚本读同一份 INI 配置，优先级 **命令行参数 > 环境变量 > 配置文件 > 内置默认**（直连模式的 `[server]` 例外：不读环境变量）。
 
-```bash
-export SSHGO_RELAY_CONFIG=/path/to/relay.conf   # 默认 ~/.ssh/sshgo_relay.conf
-```
-
-环境变量兜底：`SSHGO_RELAY_CONFIG`（配置路径）、`SSHGO_RELAY_TOKEN`（令牌）、`SSHGO_RELAY_ADDR`（中继 host:port）、`SSHGO_CLIENT_ID`（客户机 id）。
-
-模板 `relay.conf.example`（复制后填实际值）：
+- 模板：`sshgo.conf.example`，用 `cp sshgo.conf.example sshgo.conf` 生成本地配置。`sshgo.conf` 已被 `.gitignore` 忽略，不会提交。
+- 位置：启动脚本读仓库根目录的 `sshgo.conf`；直接运行 `scripts/*.py` 且不带 `--config` 时，默认读 `~/.ssh/sshgo_relay.conf`，或用环境变量 `SSHGO_RELAY_CONFIG` 指定。
+- 环境变量兜底（反向模式 / 中继 / 我方）：`SSHGO_RELAY_CONFIG`（配置路径）、`SSHGO_RELAY_TOKEN`（令牌）、`SSHGO_RELAY_ADDR`（中继 host:port）、`SSHGO_CLIENT_ID`（客户机 id）。
 
 ```ini
-[relay]    bind, port, token, ttl, agent_wait, log_level   # relay.py 用
-[client]   connect, client_id, relay_token, relay_retry    # sshd_lite.py --connect 用
-[agent]    relay, token                                    # sshgo proxy / add-relay 用
+[server]   bind, port, user, password, authorized_keys, shell, log_level   # 直连模式（sshgo_server）
+[relay]    bind, port, token, ttl, agent_wait, log_level                   # 中继 relay.py
+[client]   connect, client_id, relay_token, relay_retry                    # 反向模式客户机（sshgo_client）
+[agent]    relay, token                                                    # 我方 sshgo proxy / add-relay
 ```
 
-于是上面三处可简化为：
+只填你这台机器扮演的角色那一段。`[relay]`、`[client]`、`[agent]` 三段的 token 必须是同一个值。用配置文件后命令可简化为：
 
 ```bash
-# 中继端
-python3 relay.py --config relay.conf
-# 客户机（只靠 clientid + token，无需密码）
-python3 sshd_lite.py --config relay.conf
-# 我方（无需密码）
-sshgo add-relay <名称> --user any --no-password --config relay.conf
+python3 scripts/relay.py --config sshgo.conf                              # 中继端
+python3 scripts/sshd_lite.py --config sshgo.conf                          # 客户机反向模式
+python3 scripts/sshd_lite.py --direct --config sshgo.conf                 # 直连模式
+sshgo add-relay <名称> --user any --no-password --config sshgo.conf       # 我方
 ```
-
-命令行参数仍可单独覆盖任意一项。
 
 ---
 
@@ -197,4 +216,18 @@ sshgo add-relay <名称> --user any --no-password --config relay.conf
 
 - `sshgo kiro-session`：列出 kiro-cli 聊天会话。
 - `sshgo --help`：完整帮助。
-- 文件清单：`sshgo.py`（连接工具）、`sshd_lite.py`（SSH 服务端）、`relay.py`（中继）、`relay_config.py`（配置加载）、`relay.conf.example`（配置模板）、`build_sshd_lite_windows.cmd` / `start_sshd_lite_windows.cmd`（Windows 打包/启动）。
+- 目录结构：
+
+```
+SKILL.md / README.md
+sshgo.conf.example        配置模板（复制为 sshgo.conf，后者不入库）
+sshgo_server.cmd/.sh      直连模式启动（读 [server]）
+sshgo_client.cmd/.sh      反向模式启动（读 [client]）
+build.cmd                 可选：编译 Windows exe
+Dockerfile                中继镜像
+scripts/
+  sshgo.py                连接工具
+  sshd_lite.py            SSH 服务端（直连 / 反向）
+  relay.py                中继
+  relay_config.py         配置加载
+```
